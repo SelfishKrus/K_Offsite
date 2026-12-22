@@ -1,0 +1,20 @@
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Blender backups and temporary files
+*.blend1
+*.blend2
+*.blend@
+
+# Build outputs
+build/
+dist/
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,30 @@
+{
+  "format_version": 2,
+  "header": {
+    "name": "Offsite Starter Pavilion",
+    "description": "Offsite prefabrication pack for 'Offsite Starter Pavilion'. Run /function offsite/starter_pavilion/deploy to place 327 blocks at (0, 64, 0).",
+    "uuid": "0a023b0b-e273-5620-94f8-56a34c022298",
+    "version": [
+      1,
+      0,
+      0
+    ],
+    "min_engine_version": [
+      1,
+      21,
+      0
+    ]
+  },
+  "modules": [
+    {
+      "description": "Offsite structures and Realm chunk-safe deployment functions",
+      "type": "data",
+      "uuid": "5bcf9ffa-a718-58cf-939f-bc257b04c90b",
+      "version": [
+        1,
+        0,
+        0
+      ]
+    }
+  ]
+}
