@@ -400,17 +400,40 @@ class _NbtReader:
         raise ValueError(f"Unknown NBT tag id {tag_id} at offset {self._pos}")
 
 
-def loads_nbt_le(data: bytes) -> tuple[str, TagCompound]:
-    """Decode uncompressed Little-Endian Bedrock NBT bytes into (root_name, TagCompound)."""
+def loads_nbt_le_at(data: bytes | memoryview, offset: int = 0) -> tuple[str, TagCompound, int]:
+    """Decode one uncompressed Little-Endian Bedrock NBT root compound starting at offset."""
     reader = _NbtReader(data)
+    reader._pos = int(offset)
     (root_id,) = reader._read_fmt("<B")
     if root_id != TAG_COMPOUND:
-        raise ValueError(f"Expected root TAG_Compound (10), got {root_id}")
+        raise ValueError(f"Expected root TAG_Compound (10) at offset {offset}, got {root_id}")
     root_name = reader.read_string_payload()
     root_payload = reader.read_payload(TAG_COMPOUND)
     assert isinstance(root_payload, TagCompound)
-    if reader._pos != reader._len:
+    return root_name, root_payload, reader._pos
+
+
+def loads_nbt_le_sequence(data: bytes | memoryview) -> list[TagCompound]:
+    """Decode zero or more concatenated Little-Endian root NBT compounds (e.g. Bedrock BlockEntity tag 0x31)."""
+    out: list[TagCompound] = []
+    pos = 0
+    total = len(data)
+    while pos < total:
+        _name, comp, pos = loads_nbt_le_at(data, pos)
+        out.append(comp)
+    return out
+
+
+def loads_nbt_le(data: bytes) -> tuple[str, TagCompound]:
+    """Decode uncompressed Little-Endian Bedrock NBT bytes into (root_name, TagCompound)."""
+    root_name, root_payload, end_pos = loads_nbt_le_at(data, 0)
+    if end_pos != len(data):
         raise ValueError(
-            f"Trailing {reader._len - reader._pos} unparsed byte(s) after root NBT compound"
+            f"Trailing {len(data) - end_pos} unparsed byte(s) after root NBT compound"
         )
     return root_name, root_payload
+
+
+def clone_nbt_compound(comp: TagCompound) -> TagCompound:
+    """Deep-clone a TagCompound via lossless Little-Endian NBT round-trip."""
+    return loads_nbt_le(dumps_nbt_le(comp, root_name=""))[1]

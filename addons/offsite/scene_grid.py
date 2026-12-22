@@ -1,7 +1,9 @@
-"""Native Blender object workflow: textured block meshes, 1m grid/90-deg snap, and transform-to-Bedrock export."""
+"""Native Blender object workflow: textured block meshes, map import, container NBT preservation, and export."""
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import math
 
 import bmesh
@@ -9,12 +11,36 @@ import bpy
 from mathutils import Matrix, Vector
 
 from .asset_sync import ensure_custom_block_assets, texture_path_for_key
-from .catalog import BLOCKS_BY_ID, CATALOG, BlockDef, FaceTextures, build_bedrock_states
+from .bedrock_leveldb import ImportedMapRegion, summarize_block_entity
+from .catalog import (
+    BLOCKS_BY_ID,
+    CATALOG,
+    BlockDef,
+    FaceTextures,
+    bedrock_states_to_blender_euler,
+    build_bedrock_states,
+    update_raw_states_with_orientation,
+)
+from .icons import reload_icons
 from .mcpack import sanitize_slug
 from .mcstructure import PlacedVoxel
+from .nbt_le import TagCompound, dumps_nbt_le, loads_nbt_le
 
 BUILD_COLLECTION = "Offsite_Build"
 COMPASS_OBJECT_NAME = "Offsite_Compass"
+
+
+def encode_nbt_b64(comp: TagCompound | None) -> str:
+    if comp is None or len(comp) == 0:
+        return ""
+    return base64.b64encode(dumps_nbt_le(comp, root_name="")).decode("ascii")
+
+
+def decode_nbt_b64(b64_text: str) -> TagCompound | None:
+    s = b64_text.strip()
+    if not s:
+        return None
+    return loads_nbt_le(base64.b64decode(s.encode("ascii")))[1]
 
 
 def get_all_block_defs(scene: bpy.types.Scene) -> list[BlockDef]:
@@ -128,7 +154,6 @@ def _get_or_create_textured_material(
         tex_node.image = img
         tex_node.interpolation = "Closest"
         tex_node.extension = "REPEAT"
-        # Active Image Texture node ensures Solid Viewport (color_type='TEXTURE') shows this texture!
         nt.nodes.active = tex_node
 
         nt.links.new(tex_node.outputs["Color"], bsdf.inputs["Base Color"])
@@ -213,12 +238,11 @@ def _add_uv_box(
                 elif fkey == "east":
                     lu = (co.y - min_co[1]) / max(sy, 1e-6)
                     lv = (co.z - min_co[2]) / max(sz, 1e-6)
-                else:  # west
+                else:
                     lu = 1.0 - (co.y - min_co[1]) / max(sy, 1e-6)
                     lv = (co.z - min_co[2]) / max(sz, 1e-6)
                 loop[uv_layer].uv = (u0 + lu * (u1 - u0), v0 + lv * (v1 - v0))
         else:
-            # World-aligned 1m=1UV box projection (preserves exact 16x16 pixel density on slabs/stairs)
             for loop in face.loops:
                 co = loop.vert.co
                 if fkey == "top":
@@ -231,7 +255,7 @@ def _add_uv_box(
                     u, v = 0.5 - co.x, co.z + 0.5
                 elif fkey == "east":
                     u, v = co.y + 0.5, co.z + 0.5
-                else:  # west
+                else:
                     u, v = 0.5 - co.y, co.z + 0.5
                 loop[uv_layer].uv = (u, v)
 
@@ -244,7 +268,6 @@ def ensure_block_mesh(scene: bpy.types.Scene, block_id: str, rebuild: bool = Fal
     if existing is not None and not rebuild and len(existing.vertices) > 0 and len(existing.materials) > 0:
         return existing
 
-    # Ensure texture exists on disk (if custom block)
     if bdef.category == "CUSTOM" and not texture_path_for_key(bdef.textures.top).is_file():
         ensure_custom_block_assets(bdef, allow_network=False)
 
@@ -282,7 +305,6 @@ def ensure_block_mesh(scene: bpy.types.Scene, block_id: str, rebuild: bool = Fal
     if shape == "SLAB":
         _add_uv_box(bm, uv_layer, (-0.5, -0.5, -0.5), (0.5, 0.5, 0.0), face_mats)
     elif shape == "STAIR":
-        # Lower half slab + upper North (+Y) back step
         _add_uv_box(bm, uv_layer, (-0.5, -0.5, -0.5), (0.5, 0.5, 0.0), face_mats)
         _add_uv_box(bm, uv_layer, (-0.5, 0.0, 0.0), (0.5, 0.5, 0.5), face_mats)
     elif shape == "PANE":
@@ -292,7 +314,6 @@ def ensure_block_mesh(scene: bpy.types.Scene, block_id: str, rebuild: bool = Fal
         _add_uv_box(bm, uv_layer, (-0.5, -0.0625, 0.1875), (0.5, 0.0625, 0.375), face_mats)
         _add_uv_box(bm, uv_layer, (-0.5, -0.0625, -0.25), (0.5, 0.0625, -0.0625), face_mats)
     elif shape == "LANTERN":
-        # Exact pixel rectangles on Frame-0 16x16 Mojang textures/blocks/lantern.png
         body_uv = {
             "north": (0.0 / 16.0, 7.0 / 16.0, 6.0 / 16.0, 14.0 / 16.0),
             "south": (0.0 / 16.0, 7.0 / 16.0, 6.0 / 16.0, 14.0 / 16.0),
@@ -317,7 +338,6 @@ def ensure_block_mesh(scene: bpy.types.Scene, block_id: str, rebuild: bool = Fal
         _add_uv_box(bm, uv_layer, (-0.125, -0.125, -0.0625), (0.125, 0.125, 0.0625), face_mats, cap_uv)
         _add_uv_box(bm, uv_layer, (-0.0625, -0.0625, 0.0625), (0.0625, 0.0625, 0.25), face_mats, chain_uv)
     elif shape == "TORCH":
-        # Exact pixel bounds on Mojang textures/blocks/torch_on.png: x=[7..9], y_bottom=[0..10]
         torch_uv = {
             "north": (7.0 / 16.0, 0.0 / 16.0, 9.0 / 16.0, 10.0 / 16.0),
             "south": (7.0 / 16.0, 0.0 / 16.0, 9.0 / 16.0, 10.0 / 16.0),
@@ -344,12 +364,9 @@ def ensure_compass(scene: bpy.types.Scene) -> bpy.types.Object:
     if obj is None:
         mesh = bpy.data.meshes.new(f"{COMPASS_OBJECT_NAME}_Mesh")
         verts = [
-            # Unit origin cell outline [-0.5, 0.5]^3 centered at (0, 0, 0)
             (-0.5, -0.5, -0.5), (0.5, -0.5, -0.5), (0.5, 0.5, -0.5), (-0.5, 0.5, -0.5),
             (-0.5, -0.5, 0.5), (0.5, -0.5, 0.5), (0.5, 0.5, 0.5), (-0.5, 0.5, 0.5),
-            # North (+Y, Minecraft -Z) arrow shaft & head
             (0.0, 0.5, -0.48), (0.0, 2.2, -0.48), (-0.3, 1.75, -0.48), (0.3, 1.75, -0.48),
-            # East (+X, Minecraft +X) tick
             (0.5, 0.0, -0.48), (1.4, 0.0, -0.48),
         ]
         edges = [
@@ -402,6 +419,8 @@ def spawn_block_object(
     location: tuple[float, float, float] = (0.0, 0.0, 0.0),
     rotation_euler: tuple[float, float, float] = (0.0, 0.0, 0.0),
     waterlogged: bool = False,
+    raw_states: TagCompound | None = None,
+    block_entity: TagCompound | None = None,
     collection: bpy.types.Collection | None = None,
     select: bool = True,
 ) -> bpy.types.Object:
@@ -412,9 +431,15 @@ def spawn_block_object(
     obj = bpy.data.objects.new(short, mesh)
     obj.location = (float(location[0]), float(location[1]), float(location[2]))
     obj.rotation_euler = (float(rotation_euler[0]), float(rotation_euler[1]), float(rotation_euler[2]))
-    obj.offsite_block.is_offsite_block = True
-    obj.offsite_block.block_id = block_id
-    obj.offsite_block.waterlogged = bool(waterlogged)
+
+    props = obj.offsite_block
+    props.is_offsite_block = True
+    props.block_id = block_id
+    props.waterlogged = bool(waterlogged)
+    props.raw_states_b64 = encode_nbt_b64(raw_states)
+    props.block_entity_b64 = encode_nbt_b64(block_entity)
+    props.block_entity_summary = summarize_block_entity(block_entity)
+    props.imported_rot_euler = (float(rotation_euler[0]), float(rotation_euler[1]), float(rotation_euler[2]))
     obj["offsite_block_id"] = block_id
 
     target_col = collection if collection is not None else ensure_build_collection(scene)
@@ -430,11 +455,17 @@ def spawn_block_object(
 
 
 def replace_block_object_type(scene: bpy.types.Scene, obj: bpy.types.Object, new_block_id: str) -> None:
-    """Swap an existing Offsite block object's mesh & Bedrock block_id while preserving transforms & modifiers."""
+    """Swap an existing Offsite block object's mesh & block_id while preserving transforms & clearing stale NBT."""
+    old_id = get_object_block_id(obj)
     mesh = ensure_block_mesh(scene, new_block_id)
     obj.data = mesh
-    obj.offsite_block.is_offsite_block = True
-    obj.offsite_block.block_id = new_block_id
+    props = obj.offsite_block
+    props.is_offsite_block = True
+    props.block_id = new_block_id
+    if old_id != new_block_id:
+        props.raw_states_b64 = ""
+        props.block_entity_b64 = ""
+        props.block_entity_summary = ""
     obj["offsite_block_id"] = new_block_id
 
 
@@ -442,22 +473,150 @@ def count_offsite_blocks(scene: bpy.types.Scene) -> int:
     return sum(1 for obj in scene.objects if is_offsite_block_object(obj))
 
 
+def count_preserved_containers(scene: bpy.types.Scene) -> int:
+    return sum(
+        1
+        for obj in scene.objects
+        if is_offsite_block_object(obj) and bool(obj.offsite_block.block_entity_b64)
+    )
+
+
+def _deterministic_color_for_id(block_id: str) -> tuple[float, float, float]:
+    h = hashlib.md5(block_id.encode("utf-8")).digest()
+    return (0.25 + (h[0] / 255.0) * 0.65, 0.25 + (h[1] / 255.0) * 0.65, 0.25 + (h[2] / 255.0) * 0.65)
+
+
+def _infer_shape_and_schema(block_id: str, states: TagCompound) -> tuple[str, str]:
+    short = block_id.split(":", 1)[-1]
+    if short.endswith("_stairs") or "weirdo_direction" in states:
+        return "STAIR", "STAIR"
+    if short.endswith("_slab") or "minecraft:vertical_half" in states:
+        return "SLAB", "SLAB"
+    if "pillar_axis" in states:
+        return "PILLAR", "PILLAR"
+    if short.endswith("_pane"):
+        return "PANE", "NONE"
+    if short.endswith("_fence") or short.endswith("_wall"):
+        return "FENCE", "NONE"
+    if "hanging" in states:
+        return "LANTERN", "LANTERN"
+    if "minecraft:cardinal_direction" in states:
+        return "CUBE", "CARDINAL"
+    return "CUBE", "NONE"
+
+
+def populate_imported_region(
+    context: bpy.types.Context,
+    region: ImportedMapRegion,
+    clear_existing: bool = True,
+) -> tuple[int, int]:
+    """Spawn all imported Bedrock map blocks into Blender preserving exact states and container BlockEntities."""
+    scene = context.scene
+    settings = scene.offsite
+    configure_native_blender_environment(context, enable_snap=True)
+    build_col = ensure_build_collection(scene)
+
+    if clear_existing:
+        for obj in list(scene.objects):
+            if is_offsite_block_object(obj):
+                bpy.data.objects.remove(obj, do_unlink=True)
+
+    # Auto-register any un-cataloged Bedrock block IDs offline (fast, zero blocking HTTP calls)
+    known_ids = {b.block_id for b in get_all_block_defs(scene)}
+    added_custom = False
+    for v in region.voxels:
+        if v.block_id in known_ids:
+            continue
+        known_ids.add(v.block_id)
+        shape, schema = _infer_shape_and_schema(v.block_id, v.states)
+        rgb = _deterministic_color_for_id(v.block_id)
+        item = settings.custom_blocks.add()
+        item.block_id = v.block_id
+        item.label = v.block_id.split(":", 1)[-1].replace("_", " ").title()
+        item.shape = shape
+        item.state_schema = schema
+        item.color = rgb
+        bdef = BlockDef(
+            block_id=v.block_id,
+            label=item.label,
+            category="CUSTOM",
+            shape=shape,
+            state_schema=schema,
+            color=(rgb[0], rgb[1], rgb[2], 1.0),
+            textures=FaceTextures.uniform(sanitize_slug(v.block_id)),
+        )
+        ensure_custom_block_assets(bdef, allow_network=False)
+        added_custom = True
+
+    if added_custom:
+        reload_icons()
+
+    min_x, min_y, min_z = region.bounds_min
+    spawned = 0
+    for v in region.voxels:
+        bdef = get_block_def(scene, v.block_id)
+        # Inverse of (rx, ry, rz) = (bx, bz, -by) anchored at bounds_min:
+        bx = v.wx - min_x
+        by = min_z - v.wz
+        bz = v.wy - min_y
+        rot = bedrock_states_to_blender_euler(bdef.shape, bdef.state_schema, v.states)
+        spawn_block_object(
+            context,
+            v.block_id,
+            location=(bx, by, bz),
+            rotation_euler=rot,
+            waterlogged=v.waterlogged,
+            raw_states=v.states,
+            block_entity=v.block_entity,
+            collection=build_col,
+            select=False,
+        )
+        spawned += 1
+
+    # Sync export settings so exporting back replaces the exact imported region seamlessly
+    settings.target_x = min_x
+    settings.target_y = min_y
+    settings.target_z = min_z
+    settings.anchor_mode = "ORIGIN"
+    settings.has_imported_region = True
+    settings.replace_imported_region = True
+    settings.imported_min = region.bounds_min
+    settings.imported_max = region.bounds_max
+    settings.imported_dimension = str(region.dimension)
+    settings.imported_source_kind = region.source_kind
+    settings.imported_source_path = region.source_path
+    settings.pack_name = f"Offsite - {region.world_name}"
+    settings.build_slug = sanitize_slug(region.world_name, fallback="map_edit")
+
+    return spawned, region.block_entity_count
+
+
 def _horizontal_facing_from_vec(vec: Vector) -> int:
-    """Map a horizontal direction vector in Blender XY to facing (0=North +Y, 1=East +X, 2=South -Y, 3=West -X)."""
     if abs(vec.y) >= abs(vec.x):
         return 0 if vec.y >= 0.0 else 2
     return 1 if vec.x >= 0.0 else 3
+
+
+def _six_dir_from_vec(vec: Vector) -> int:
+    """Map a 3D Blender vector to Bedrock 6-way facing_direction (0=down,1=up,2=north,3=south,4=west,5=east)."""
+    ax, ay, az = abs(vec.x), abs(vec.y), abs(vec.z)
+    if az >= ax and az >= ay:
+        return 1 if vec.z >= 0.0 else 0
+    if ay >= ax and ay >= az:
+        return 2 if vec.y >= 0.0 else 3
+    return 5 if vec.x >= 0.0 else 4
 
 
 def extract_orientation_from_matrix(
     shape: str,
     state_schema: str,
     rot3: Matrix,
-) -> tuple[int, int, int]:
-    """Derive Bedrock (facing, vertical_half, pillar_axis) directly from a native Blender 3x3 transform matrix."""
+) -> tuple[int, int, int, int]:
+    """Derive Bedrock (facing, vertical_half, pillar_axis, six_dir) from a native Blender 3x3 matrix."""
     facing = 0
     vertical_half = 0
     pillar_axis = 0
+    six_dir = 1
 
     if state_schema == "STAIR":
         world_down = rot3 @ Vector((0.0, 0.0, -1.0))
@@ -471,24 +630,70 @@ def extract_orientation_from_matrix(
         world_axis = rot3 @ Vector((0.0, 0.0, 1.0))
         ax, ay, az = abs(world_axis.x), abs(world_axis.y), abs(world_axis.z)
         if az >= ax and az >= ay:
-            pillar_axis = 0  # MC Y (vertical)
+            pillar_axis = 0
         elif ax >= ay and ax >= az:
-            pillar_axis = 1  # MC X (East-West)
+            pillar_axis = 1
         else:
-            pillar_axis = 2  # MC Z (North-South)
+            pillar_axis = 2
     elif state_schema == "CARDINAL":
-        # Base carved_pumpkin face points toward -Y (South, facing Front View Numpad 1)
         world_front = rot3 @ Vector((0.0, -1.0, 0.0))
         facing = _horizontal_facing_from_vec(world_front)
+        six_dir = _six_dir_from_vec(world_front)
+    elif state_schema == "BARREL":
+        world_lid = rot3 @ Vector((0.0, 0.0, 1.0))
+        six_dir = _six_dir_from_vec(world_lid)
+        facing = _horizontal_facing_from_vec(world_lid)
+    elif state_schema == "DISPENSER":
+        world_mouth = rot3 @ Vector((0.0, -1.0, 0.0))
+        six_dir = _six_dir_from_vec(world_mouth)
+        facing = _horizontal_facing_from_vec(world_mouth)
+    elif state_schema == "HOPPER":
+        world_nozzle = rot3 @ Vector((0.0, 0.0, -1.0))
+        six_dir = _six_dir_from_vec(world_nozzle)
+        if six_dir == 1:
+            six_dir = 0
+        facing = _horizontal_facing_from_vec(world_nozzle)
     elif state_schema == "LANTERN":
         world_down = rot3 @ Vector((0.0, 0.0, -1.0))
         vertical_half = 1 if world_down.z > 0.2 else 0
+    else:
+        world_front = rot3 @ Vector((0.0, -1.0, 0.0))
+        facing = _horizontal_facing_from_vec(world_front)
+        six_dir = _six_dir_from_vec(world_front)
 
-    return facing, vertical_half, pillar_axis
+    return facing, vertical_half, pillar_axis, six_dir
+
+
+def _resolve_states_for_object(
+    obj: bpy.types.Object,
+    bdef: BlockDef,
+    rot3: Matrix,
+    force_update_orientation: bool = False,
+) -> TagCompound:
+    facing, half, axis, six_dir = extract_orientation_from_matrix(bdef.shape, bdef.state_schema, rot3)
+    raw_states = decode_nbt_b64(obj.offsite_block.raw_states_b64)
+    if raw_states is not None:
+        imp_rot = obj.offsite_block.imported_rot_euler
+        cur_rot = obj.rotation_euler
+        rot_changed = (
+            force_update_orientation
+            or abs(cur_rot.x - imp_rot[0]) > 1e-3
+            or abs(cur_rot.y - imp_rot[1]) > 1e-3
+            or abs(cur_rot.z - imp_rot[2]) > 1e-3
+        )
+        if rot_changed:
+            return update_raw_states_with_orientation(raw_states, facing, half, axis, six_dir)
+        return raw_states
+    return build_bedrock_states(
+        bdef.state_schema,
+        facing=facing,
+        vertical_half=half,
+        pillar_axis=axis,
+        six_dir=six_dir,
+    )
 
 
 def _find_basis_vertex_indices(base_verts: list[Vector], base_mid: Vector) -> tuple[int, int, int, Matrix] | None:
-    """Select 3 vertices whose offsets from base_mid form an invertible 3x3 basis for modifier chunk orientation."""
     n = len(base_verts)
     for i0 in range(n):
         d0 = base_verts[i0] - base_mid
@@ -507,7 +712,7 @@ def _find_basis_vertex_indices(base_verts: list[Vector], base_mid: Vector) -> tu
 
 
 def collect_placed_voxels(context: bpy.types.Context) -> list[PlacedVoxel]:
-    """Read all Offsite block objects (including unapplied Array/Mirror modifiers) into Bedrock PlacedVoxels."""
+    """Read all Offsite block objects (including Array/Mirror modifiers & preserved BlockEntities)."""
     scene = context.scene
     depsgraph = context.evaluated_depsgraph_get()
     placed: list[PlacedVoxel] = []
@@ -519,19 +724,20 @@ def collect_placed_voxels(context: bpy.types.Context) -> list[PlacedVoxel]:
         block_id = get_object_block_id(obj)
         bdef = get_block_def(scene, block_id)
         waterlogged = get_object_waterlogged(obj)
+        block_entity = decode_nbt_b64(obj.offsite_block.block_entity_b64)
 
         eval_obj = obj.evaluated_get(depsgraph)
         world_mat = eval_obj.matrix_world.copy()
         base_mesh = obj.data
         n_base = len(base_mesh.vertices)
 
-        # Fast path when no geometry-multiplying modifiers (Array / Mirror) are active
         if not obj.modifiers or n_base == 0:
             t = world_mat.translation
             bx, by, bz = round(t.x), round(t.y), round(t.z)
-            facing, half, axis = extract_orientation_from_matrix(bdef.shape, bdef.state_schema, world_mat.to_3x3())
-            states = build_bedrock_states(bdef.state_schema, facing=facing, vertical_half=half, pillar_axis=axis)
-            placed.append(PlacedVoxel(bx, by, bz, block_id, states, waterlogged=waterlogged))
+            states = _resolve_states_for_object(obj, bdef, world_mat.to_3x3())
+            placed.append(
+                PlacedVoxel(bx, by, bz, block_id, states, waterlogged=waterlogged, block_entity=block_entity)
+            )
             continue
 
         eval_mesh = eval_obj.to_mesh()
@@ -540,16 +746,12 @@ def collect_placed_voxels(context: bpy.types.Context) -> list[PlacedVoxel]:
             if n_eval == n_base or n_eval == 0 or (n_eval % n_base != 0):
                 t = world_mat.translation
                 bx, by, bz = round(t.x), round(t.y), round(t.z)
-                facing, half, axis = extract_orientation_from_matrix(
-                    bdef.shape, bdef.state_schema, world_mat.to_3x3()
+                states = _resolve_states_for_object(obj, bdef, world_mat.to_3x3())
+                placed.append(
+                    PlacedVoxel(bx, by, bz, block_id, states, waterlogged=waterlogged, block_entity=block_entity)
                 )
-                states = build_bedrock_states(
-                    bdef.state_schema, facing=facing, vertical_half=half, pillar_axis=axis
-                )
-                placed.append(PlacedVoxel(bx, by, bz, block_id, states, waterlogged=waterlogged))
                 continue
 
-            # Multiple copies produced by Array and/or Mirror modifiers
             base_pts = [v.co.copy() for v in base_mesh.vertices]
             bmin = Vector((min(p.x for p in base_pts), min(p.y for p in base_pts), min(p.z for p in base_pts)))
             bmax = Vector((max(p.x for p in base_pts), max(p.y for p in base_pts), max(p.z for p in base_pts)))
@@ -564,7 +766,6 @@ def collect_placed_voxels(context: bpy.types.Context) -> list[PlacedVoxel]:
                 cmax = Vector((max(p.x for p in wpts), max(p.y for p in wpts), max(p.z for p in wpts)))
                 chunk_mid = (cmin + cmax) * 0.5
 
-                # Recover exact 3x3 rotation/reflection matrix for this chunk (handles Mirror modifier!)
                 if basis is not None:
                     i0, i1, i2, b_inv = basis
                     w_mat = Matrix((wpts[i0] - chunk_mid, wpts[i1] - chunk_mid, wpts[i2] - chunk_mid)).transposed()
@@ -572,14 +773,12 @@ def collect_placed_voxels(context: bpy.types.Context) -> list[PlacedVoxel]:
                 else:
                     chunk_rot3 = world_mat.to_3x3()
 
-                # Origin of this block cell in world space = chunk_mid - chunk_rot3 @ base_mid
                 cell_center = chunk_mid - (chunk_rot3 @ base_mid)
                 bx, by, bz = round(cell_center.x), round(cell_center.y), round(cell_center.z)
-                facing, half, axis = extract_orientation_from_matrix(bdef.shape, bdef.state_schema, chunk_rot3)
-                states = build_bedrock_states(
-                    bdef.state_schema, facing=facing, vertical_half=half, pillar_axis=axis
+                states = _resolve_states_for_object(obj, bdef, chunk_rot3, force_update_orientation=(c > 0))
+                placed.append(
+                    PlacedVoxel(bx, by, bz, block_id, states, waterlogged=waterlogged, block_entity=block_entity)
                 )
-                placed.append(PlacedVoxel(bx, by, bz, block_id, states, waterlogged=waterlogged))
         finally:
             eval_obj.to_mesh_clear()
 

@@ -1,17 +1,24 @@
-"""Native Blender operators for icon-led block spawning, swapping, voxelizing, presets, and Realm .mcpack export."""
+"""Native Blender operators for block building, map/Realm import, container preservation, and export back."""
 
 from __future__ import annotations
 
 import math
+import webbrowser
 from pathlib import Path
 
 import bpy
-from bpy.props import BoolProperty, IntVectorProperty, StringProperty
+from bpy.props import BoolProperty, IntProperty, StringProperty
 from bpy_extras.io_utils import ExportHelper
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
+from . import realms_client
 from .asset_sync import ensure_custom_block_assets
+from .bedrock_leveldb import (
+    discover_local_bedrock_worlds,
+    import_map_region,
+    patch_world_region,
+)
 from .catalog import CATALOG, BlockDef, FaceTextures, compute_instance_euler, nearest_catalog_block
 from .icons import reload_icons
 from .mcpack import (
@@ -22,13 +29,13 @@ from .mcpack import (
 )
 from .mcstructure import compile_tiled_structures
 from .scene_grid import (
-    BUILD_COLLECTION,
     collect_placed_voxels,
     configure_native_blender_environment,
     ensure_block_mesh,
     ensure_build_collection,
     get_all_block_defs,
     is_offsite_block_object,
+    populate_imported_region,
     replace_block_object_type,
     spawn_block_object,
 )
@@ -70,7 +77,7 @@ class OFFSITE_OT_palette_click(bpy.types.Operator):
     bl_label = "Use Bedrock Block"
     bl_description = (
         "Click to add this official-textured block at the 3D Cursor (native Shift+A workflow), "
-        "or Alt/Shift+Click (or Replace mode) to swap selected Offsite blocks"
+        "or Alt/Shift+Click (or Swap mode) to replace selected Offsite blocks"
     )
     bl_options = {"REGISTER", "UNDO"}
 
@@ -88,7 +95,6 @@ class OFFSITE_OT_palette_click(bpy.types.Operator):
         bid = self.block_id.strip() or settings.active_block_id
         settings.active_block_id = bid
 
-        # Keep native Solid Texture display active without forcing snap off/on if already set
         if context.screen is not None:
             for area in context.screen.areas:
                 if area.type == "VIEW_3D":
@@ -108,7 +114,6 @@ class OFFSITE_OT_palette_click(bpy.types.Operator):
             self.report({"INFO"}, f"Swapped {len(selected_blocks)} block(s) to {bid}.")
             return {"FINISHED"}
 
-        # Native Blender Shift+A convention: spawn at 1m-snapped 3D cursor & make active/selected for G/R/Shift+D
         loc = _snapped_cursor_grid(scene)
         spawn_block_object(context, bid, location=loc, select=True)
         self.report({"INFO"}, f"Added {bid} at {loc}. Use native G / R / Shift+D / Alt+D.")
@@ -167,7 +172,7 @@ class OFFSITE_OT_add_custom_block(bpy.types.Operator):
         settings = context.scene.offsite
         raw_id = settings.custom_block_id.strip().lower()
         if not raw_id:
-            self.report({"ERROR"}, "Enter a Bedrock block ID (e.g. minecraft:amethyst_block).")
+            self.report({"ERROR"}, "Enter a Bedrock block ID (e.g. minecraft:crying_obsidian).")
             return {"CANCELLED"}
         if ":" not in raw_id:
             raw_id = f"minecraft:{raw_id}"
@@ -209,7 +214,7 @@ class OFFSITE_OT_fill_box(bpy.types.Operator):
     bl_description = "Spawn native Offsite block objects filling or hollowing a 3D box (or remove blocks inside it)"
     bl_options = {"REGISTER", "UNDO"}
 
-    mode: StringProperty(name="Mode", default="SOLID")  # SOLID, HOLLOW, CLEAR
+    mode: StringProperty(name="Mode", default="SOLID")
 
     def execute(self, context: bpy.types.Context):
         scene = context.scene
@@ -222,18 +227,13 @@ class OFFSITE_OT_fill_box(bpy.types.Operator):
 
         volume = (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1)
         if volume > 10000:
-            self.report(
-                {"ERROR"},
-                f"Box volume ({volume} blocks) exceeds 10,000-object limit. Use native Array modifiers for huge walls.",
-            )
+            self.report({"ERROR"}, f"Box volume ({volume}) exceeds 10,000-object limit. Use Array modifiers.")
             return {"CANCELLED"}
 
-        # Index existing blocks by integer grid cell so we replace cleanly without duplicates
         existing_map: dict[tuple[int, int, int], bpy.types.Object] = {}
         for obj in list(scene.objects):
             if is_offsite_block_object(obj):
-                key = (round(obj.location.x), round(obj.location.y), round(obj.location.z))
-                existing_map[key] = obj
+                existing_map[(round(obj.location.x), round(obj.location.y), round(obj.location.z))] = obj
 
         bid = settings.active_block_id
         changed = 0
@@ -252,13 +252,7 @@ class OFFSITE_OT_fill_box(bpy.types.Operator):
                         if old is not None:
                             replace_block_object_type(scene, old, bid)
                         else:
-                            spawn_block_object(
-                                context,
-                                bid,
-                                location=(bx, by, bz),
-                                collection=build_col,
-                                select=False,
-                            )
+                            spawn_block_object(context, bid, location=(bx, by, bz), collection=build_col, select=False)
                         changed += 1
 
         self.report({"INFO"}, f"Box {self.mode.lower()}: updated {changed} block object(s).")
@@ -298,7 +292,7 @@ class OFFSITE_OT_voxelize_mesh(bpy.types.Operator):
 
         est_cells = (max_x - min_x + 1) * (max_y - min_y + 1) * (max_z - min_z + 1)
         if est_cells > 25000:
-            self.report({"ERROR"}, f"Bounding volume ({est_cells} cells) exceeds 25,000-cell limit. Scale down mesh.")
+            self.report({"ERROR"}, f"Bounding volume ({est_cells} cells) exceeds 25,000-cell limit.")
             return {"CANCELLED"}
 
         bvh = BVHTree.FromObject(eval_obj, depsgraph)
@@ -373,7 +367,6 @@ class OFFSITE_OT_load_sample_pavilion(bpy.types.Operator):
         configure_native_blender_environment(context, enable_snap=True)
         build_col = ensure_build_collection(scene)
 
-        # Clear existing Offsite block objects before spawning fresh pavilion
         for obj in list(scene.objects):
             if is_offsite_block_object(obj):
                 bpy.data.objects.remove(obj, do_unlink=True)
@@ -383,7 +376,6 @@ class OFFSITE_OT_load_sample_pavilion(bpy.types.Operator):
         def put(x: int, y: int, z: int, bid: str, shape: str = "CUBE", facing: int = 0, half: int = 0, axis: int = 0) -> None:
             spec[(x, y, z)] = (bid, shape, facing, half, axis)
 
-        # 1. Foundation platform (x=0..8, y=0..8, z=0)
         for x in range(0, 9):
             for y in range(0, 9):
                 is_edge = x in (0, 8) or y in (0, 8)
@@ -395,17 +387,14 @@ class OFFSITE_OT_load_sample_pavilion(bpy.types.Operator):
                 else:
                     put(x, y, 0, "minecraft:oak_planks" if (x + y) % 2 == 0 else "minecraft:spruce_planks")
 
-        # 2. South entrance stairs ascending North (+Y -> facing=0)
         for x in (3, 4, 5):
             put(x, -1, 0, "minecraft:stone_brick_stairs", "STAIR", facing=0, half=0)
 
-        # 3. Four vertical oak log corner pillars (z=1..4)
         for x in (0, 8):
             for y in (0, 8):
                 for z in range(1, 5):
                     put(x, y, z, "minecraft:oak_log", "PILLAR", axis=0)
 
-        # 4. Horizontal timber tie-beams at z=4
         for x in range(1, 8):
             put(x, 0, 4, "minecraft:oak_log", "PILLAR", axis=1)
             put(x, 8, 4, "minecraft:oak_log", "PILLAR", axis=1)
@@ -413,7 +402,6 @@ class OFFSITE_OT_load_sample_pavilion(bpy.types.Operator):
             put(0, y, 4, "minecraft:oak_log", "PILLAR", axis=2)
             put(8, y, 4, "minecraft:oak_log", "PILLAR", axis=2)
 
-        # 5. Perimeter walls, railings, and glass windows (z=1..3)
         for x in range(1, 8):
             put(x, 8, 1, "minecraft:stone_bricks")
             for z in (2, 3):
@@ -432,7 +420,6 @@ class OFFSITE_OT_load_sample_pavilion(bpy.types.Operator):
                     put(x, y, 2, "minecraft:oak_planks")
                     put(x, y, 3, "minecraft:oak_planks")
 
-        # 6. Pitched gable roof along X with East/West stair slopes and spruce ridge slabs
         for y in range(-1, 10):
             put(-1, y, 4, "minecraft:oak_stairs", "STAIR", facing=1, half=0)
             put(0, y, 5, "minecraft:oak_stairs", "STAIR", facing=1, half=0)
@@ -446,7 +433,6 @@ class OFFSITE_OT_load_sample_pavilion(bpy.types.Operator):
             put(4, y, 8, "minecraft:spruce_slab", "SLAB", half=0)
             put(5, y, 7, "minecraft:spruce_slab", "SLAB", half=1)
 
-        # Gable infill triangles on North (y=8) and South (y=0)
         for y in (0, 8):
             for x in range(1, 8):
                 put(x, y, 5, "minecraft:oak_planks")
@@ -455,22 +441,16 @@ class OFFSITE_OT_load_sample_pavilion(bpy.types.Operator):
             for x in range(3, 6):
                 put(x, y, 7, "minecraft:oak_planks")
 
-        # 7. Hanging lanterns (rotated 180 deg around Y -> hanging=1)
         put(2, 0, 3, "minecraft:lantern", "LANTERN", half=1)
         put(6, 0, 3, "minecraft:lantern", "LANTERN", half=1)
         put(4, 4, 6, "minecraft:lantern", "LANTERN", half=1)
 
         for (x, y, z), (bid, shape, facing, half, axis) in sorted(spec.items()):
             rot = compute_instance_euler(shape, facing=facing, vertical_half=half, pillar_axis=axis)
-            spawn_block_object(
-                context,
-                bid,
-                location=(x, y, z),
-                rotation_euler=rot,
-                collection=build_col,
-                select=False,
-            )
+            spawn_block_object(context, bid, location=(x, y, z), rotation_euler=rot, collection=build_col, select=False)
 
+        scene.offsite.has_imported_region = False
+        scene.offsite.replace_imported_region = False
         scene.offsite.pack_name = "Offsite Starter Pavilion"
         scene.offsite.build_slug = "starter_pavilion"
         self.report({"INFO"}, f"Spawned Offsite Starter Pavilion ({len(spec)} native textured block objects).")
@@ -489,8 +469,248 @@ class OFFSITE_OT_clear_build(bpy.types.Operator):
             if is_offsite_block_object(obj):
                 bpy.data.objects.remove(obj, do_unlink=True)
                 removed += 1
+        context.scene.offsite.has_imported_region = False
+        context.scene.offsite.replace_imported_region = False
         self.report({"INFO"}, f"Cleared {removed} Offsite block object(s).")
         return {"FINISHED"}
+
+
+# ---------------------------------------------------------------------------
+# Map & Realm Region Import / Export Back Operators
+# ---------------------------------------------------------------------------
+
+
+class OFFSITE_OT_scan_local_worlds(bpy.types.Operator):
+    bl_idname = "offsite.scan_local_worlds"
+    bl_label = "Scan Local Bedrock Worlds"
+    bl_description = "Discover local Bedrock worlds and downloaded Realm backups in Minecraft's minecraftWorlds folders"
+    bl_options = {"INTERNAL"}
+
+    def execute(self, context: bpy.types.Context):
+        settings = context.scene.offsite
+        worlds = discover_local_bedrock_worlds()
+        settings.detected_worlds.clear()
+        for wpath, wname in worlds:
+            item = settings.detected_worlds.add()
+            item.name = wname
+            item.path = wpath
+        if worlds and not settings.import_world_dir:
+            settings.import_world_dir = worlds[0][0]
+        self.report({"INFO"}, f"Found {len(worlds)} local Bedrock world(s).")
+        return {"FINISHED"}
+
+
+class OFFSITE_OT_use_detected_world(bpy.types.Operator):
+    bl_idname = "offsite.use_detected_world"
+    bl_label = "Select Detected World"
+    bl_description = "Set this local/downloaded Realm world as the active import source"
+    bl_options = {"INTERNAL"}
+
+    world_path: StringProperty(name="World Path")
+
+    def execute(self, context: bpy.types.Context):
+        context.scene.offsite.import_world_dir = self.world_path
+        return {"FINISHED"}
+
+
+class OFFSITE_OT_import_map_region(bpy.types.Operator):
+    bl_idname = "offsite.import_map_region"
+    bl_label = "Import Map Region to Blender"
+    bl_description = (
+        "Import blocks and container statuses (chests, barrels, furnaces, signs, etc.) "
+        "within the specified Minecraft coordinate range into Blender"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    source_override: StringProperty(name="Source Path Override", default="")
+
+    def execute(self, context: bpy.types.Context):
+        settings = context.scene.offsite
+        try:
+            if self.source_override.strip():
+                src_path = bpy.path.abspath(self.source_override.strip())
+            elif settings.import_source_mode == "WORLD_DIR":
+                src_path = bpy.path.abspath(settings.import_world_dir.strip())
+            elif settings.import_source_mode == "ARCHIVE_FILE":
+                src_path = bpy.path.abspath(settings.import_archive_path.strip())
+            elif settings.import_source_mode == "REALM_CLOUD":
+                src_path = bpy.path.abspath(settings.realm_cached_mcworld.strip())
+                if not src_path:
+                    raise ValueError("Download a Realm snapshot first using 'Download & Import Realm'.")
+            else:
+                raise ValueError(f"Unknown import source mode: {settings.import_source_mode}")
+
+            if not src_path:
+                raise ValueError("Specify a Bedrock world folder, .mcworld archive, or .mcstructure file first.")
+
+            cmin = (int(settings.import_min[0]), int(settings.import_min[1]), int(settings.import_min[2]))
+            cmax = (int(settings.import_max[0]), int(settings.import_max[1]), int(settings.import_max[2]))
+            dim = int(settings.import_dimension)
+
+            region = import_map_region(
+                source_path=src_path,
+                coord_min=cmin,
+                coord_max=cmax,
+                dimension=dim,
+                use_structure_bounds=bool(settings.import_use_structure_bounds),
+                source_kind_override="REALM_CLOUD" if settings.import_source_mode == "REALM_CLOUD" else None,
+            )
+
+            spawned, be_count = populate_imported_region(
+                context,
+                region,
+                clear_existing=bool(settings.import_clear_existing),
+            )
+            self.report(
+                {"INFO"},
+                f"Imported {spawned} block(s) ({be_count} container/special status preserved) "
+                f"from '{region.world_name}' [{region.bounds_min}..{region.bounds_max}].",
+            )
+            return {"FINISHED"}
+        except Exception as exc:
+            self.report({"ERROR"}, f"Map import failed: {exc}")
+            return {"CANCELLED"}
+
+
+class OFFSITE_OT_realm_start_login(bpy.types.Operator):
+    bl_idname = "offsite.realm_start_login"
+    bl_label = "Start Realm Sign-In"
+    bl_description = "Request a Microsoft Xbox device code to connect to your Minecraft Bedrock Realms"
+    bl_options = {"INTERNAL"}
+
+    open_browser: BoolProperty(name="Open Browser", default=True)
+
+    def execute(self, context: bpy.types.Context):
+        settings = context.scene.offsite
+        try:
+            info = realms_client.start_device_code_login()
+            code = info["user_code"]
+            uri = info["verification_uri"]
+            settings.realm_device_code = code
+            settings.realm_device_uri = uri
+            settings.realm_status_text = f"Enter code {code} at {uri}, then click 'Complete Sign-In'."
+            context.window_manager.clipboard = code
+            if self.open_browser:
+                webbrowser.open(f"{uri}?otc={code}")
+            self.report({"INFO"}, f"Code {code} copied to clipboard. Authorize at {uri} then click Complete Sign-In.")
+            return {"FINISHED"}
+        except Exception as exc:
+            self.report({"ERROR"}, f"Realm sign-in start failed: {exc}")
+            return {"CANCELLED"}
+
+
+class OFFSITE_OT_realm_complete_login(bpy.types.Operator):
+    bl_idname = "offsite.realm_complete_login"
+    bl_label = "Complete Sign-In & Refresh Realms"
+    bl_description = "Finish Microsoft sign-in (or reuse cached token) and list your Bedrock Realms"
+    bl_options = {"INTERNAL"}
+
+    def execute(self, context: bpy.types.Context):
+        settings = context.scene.offsite
+        try:
+            if settings.realm_device_code:
+                realms_client.complete_device_code_login()
+                settings.realm_device_code = ""
+            realms = realms_client.list_bedrock_realms()
+            settings.cloud_realms.clear()
+            for r in realms:
+                item = settings.cloud_realms.add()
+                item.realm_id = r["id"]
+                item.name = r["name"]
+                item.active_slot = r["active_slot"]
+            if realms:
+                settings.selected_realm_id = realms[0]["id"]
+                settings.selected_realm_slot = realms[0]["active_slot"]
+            settings.realm_status_text = f"Connected: found {len(realms)} Bedrock Realm(s)."
+            self.report({"INFO"}, settings.realm_status_text)
+            return {"FINISHED"}
+        except Exception as exc:
+            settings.realm_status_text = str(exc)[:140]
+            self.report({"ERROR"}, f"Realm auth/list failed: {exc}")
+            return {"CANCELLED"}
+
+
+class OFFSITE_OT_select_cloud_realm(bpy.types.Operator):
+    bl_idname = "offsite.select_cloud_realm"
+    bl_label = "Select Cloud Realm"
+    bl_options = {"INTERNAL"}
+
+    realm_id: IntProperty(name="Realm ID")
+    active_slot: IntProperty(name="Slot", default=1)
+
+    def execute(self, context: bpy.types.Context):
+        context.scene.offsite.selected_realm_id = self.realm_id
+        context.scene.offsite.selected_realm_slot = self.active_slot
+        return {"FINISHED"}
+
+
+class OFFSITE_OT_realm_download_import(bpy.types.Operator):
+    bl_idname = "offsite.realm_download_import"
+    bl_label = "Download Realm & Import Range"
+    bl_description = "Download the selected Bedrock Realm world snapshot and import the specified coordinate range"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context):
+        settings = context.scene.offsite
+        if settings.selected_realm_id <= 0:
+            self.report({"ERROR"}, "Sign in and select a Realm first.")
+            return {"CANCELLED"}
+        try:
+            mcworld_path = realms_client.download_realm_mcworld(
+                realm_id=int(settings.selected_realm_id),
+                slot_id=int(settings.selected_realm_slot),
+            )
+            settings.realm_cached_mcworld = str(mcworld_path)
+            settings.import_source_mode = "REALM_CLOUD"
+            return bpy.ops.offsite.import_map_region(source_override=str(mcworld_path))
+        except Exception as exc:
+            self.report({"ERROR"}, f"Realm download failed: {exc}")
+            return {"CANCELLED"}
+
+
+class OFFSITE_OT_export_back_world(bpy.types.Operator):
+    bl_idname = "offsite.export_back_world"
+    bl_label = "Patch Local World / .mcworld Directly"
+    bl_description = (
+        "Write edited blocks and restored container inventories directly back into the source Bedrock world "
+        "folder or .mcworld archive (close the world in Minecraft first)"
+    )
+    bl_options = {"REGISTER"}
+
+    target_path_override: StringProperty(name="Target World Path Override", default="")
+
+    def execute(self, context: bpy.types.Context):
+        settings = context.scene.offsite
+        try:
+            target = self.target_path_override.strip() or settings.imported_source_path.strip()
+            if not target:
+                raise ValueError("No target local Bedrock world or .mcworld path recorded. Import a map first.")
+            if not settings.has_imported_region:
+                raise ValueError("No imported coordinate region recorded. Import a map region first.")
+
+            voxels = collect_placed_voxels(context)
+            target_mc = (int(settings.target_x), int(settings.target_y), int(settings.target_z))
+            replace_bounds = (
+                (int(settings.imported_min[0]), int(settings.imported_min[1]), int(settings.imported_min[2])),
+                (int(settings.imported_max[0]), int(settings.imported_max[1]), int(settings.imported_max[2])),
+            )
+            dim = int(settings.imported_dimension)
+
+            ops_written, subchunks_written, be_written = patch_world_region(
+                target_path=bpy.path.abspath(target),
+                voxels=voxels,
+                target_mc=target_mc,
+                replace_bounds=replace_bounds,
+                dimension=dim,
+            )
+            settings.last_export_summary = (
+                f"Patched world directly: {subchunks_written} subchunk(s), {be_written} container/BE(s) restored"
+            )
+            self.report({"INFO"}, f"{settings.last_export_summary} ({ops_written} LevelDB op(s)).")
+            return {"FINISHED"}
+        except Exception as exc:
+            self.report({"ERROR"}, f"Direct world patch failed: {exc}")
+            return {"CANCELLED"}
 
 
 class OFFSITE_OT_copy_command(bpy.types.Operator):
@@ -514,7 +734,10 @@ class OFFSITE_OT_copy_command(bpy.types.Operator):
 class OFFSITE_OT_export_mcpack(bpy.types.Operator, ExportHelper):
     bl_idname = "offsite.export_mcpack"
     bl_label = "Export Realm Behavior Pack (.mcpack)"
-    bl_description = "Export all Offsite block objects (including Array/Mirror modifiers) as a Realm Behavior Pack"
+    bl_description = (
+        "Export all Offsite blocks (replacing edited/deleted blocks in imported regions and restoring container items) "
+        "as a Realm Behavior Pack"
+    )
     bl_options = {"REGISTER"}
 
     filename_ext = ".mcpack"
@@ -536,10 +759,17 @@ class OFFSITE_OT_export_mcpack(bpy.types.Operator, ExportHelper):
         settings = scene.offsite
 
         try:
-            voxels = collect_placed_voxels(context)
+            voxels = collect_placed_voxels(scene if isinstance(scene, bpy.types.Context) else context)
             slug = sanitize_slug(settings.build_slug or settings.pack_name, fallback="build")
             pack_name = settings.pack_name.strip() or f"Offsite {slug}"
             target_mc = (int(settings.target_x), int(settings.target_y), int(settings.target_z))
+
+            replace_bounds = None
+            if settings.has_imported_region and settings.replace_imported_region:
+                replace_bounds = (
+                    (int(settings.imported_min[0]), int(settings.imported_min[1]), int(settings.imported_min[2])),
+                    (int(settings.imported_max[0]), int(settings.imported_max[1]), int(settings.imported_max[2])),
+                )
 
             tiled = compile_tiled_structures(
                 voxels=voxels,
@@ -550,6 +780,7 @@ class OFFSITE_OT_export_mcpack(bpy.types.Operator, ExportHelper):
                 build_slug=slug,
                 tile_size=(64, 64, 64),
                 validate_overworld_height=bool(settings.validate_overworld_height),
+                replace_bounds=replace_bounds,
             )
 
             files_map = build_behavior_pack_files(
@@ -581,9 +812,10 @@ class OFFSITE_OT_export_mcpack(bpy.types.Operator, ExportHelper):
             deploy_cmd = f"/function offsite/{slug}/deploy"
             settings.last_export_path = str(out_mcpack)
             settings.last_deploy_command = deploy_cmd
+            be_note = f" | {tiled.total_block_entities} container/BE" if tiled.total_block_entities else ""
             settings.last_export_summary = (
-                f"{tiled.total_blocks} blocks | {len(tiled.tiles)} tile(s) | "
-                f"MC bounds {tiled.world_min}..{tiled.world_max}"
+                f"{tiled.total_blocks} blocks{be_note} | {len(tiled.tiles)} tile(s) | "
+                f"{tiled.world_min}..{tiled.world_max}"
             )
             self.report({"INFO"}, f"Exported {out_mcpack.name} ({settings.last_export_summary}). Run {deploy_cmd}")
             return {"FINISHED"}
@@ -603,6 +835,14 @@ CLASSES = (
     OFFSITE_OT_voxelize_mesh,
     OFFSITE_OT_load_sample_pavilion,
     OFFSITE_OT_clear_build,
+    OFFSITE_OT_scan_local_worlds,
+    OFFSITE_OT_use_detected_world,
+    OFFSITE_OT_import_map_region,
+    OFFSITE_OT_realm_start_login,
+    OFFSITE_OT_realm_complete_login,
+    OFFSITE_OT_select_cloud_realm,
+    OFFSITE_OT_realm_download_import,
+    OFFSITE_OT_export_back_world,
     OFFSITE_OT_copy_command,
     OFFSITE_OT_export_mcpack,
 )

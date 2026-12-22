@@ -1,22 +1,23 @@
-"""Curated Minecraft Bedrock 1.21+ block catalog, official texture maps, and state schemas."""
+"""Curated Minecraft Bedrock 1.21+ block catalog, official texture maps, and bidirectional state schemas."""
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
 
-from .nbt_le import TagByte, TagCompound, TagInt, TagString
+from .nbt_le import TagByte, TagCompound, TagInt, TagString, clone_nbt_compound
 
-# (id, label, description, blender_icon)
+# (id, label, description, blender_icon, number)
 CATEGORIES: list[tuple[str, str, str, str, int]] = [
     ("ALL", "All", "Show all blocks", "MESH_GRID", 0),
-    ("STONE", "Stone", "Stone, brick, deepslate, and quartz", "MESH_CUBE", 1),
+    ("STONE", "Stone", "Stone, brick, deepslate, and terrain", "MESH_CUBE", 1),
     ("WOOD", "Wood", "Planks, logs, and pillars", "OUTLINER_OB_CURVES", 2),
     ("STAIRS", "Stairs", "Directional stair blocks", "MOD_ARRAY", 3),
     ("SLABS", "Slabs", "Half-height slab blocks", "MESH_PLANE", 4),
     ("GLASS_LIGHT", "Light", "Glass, panes, lanterns, and lights", "LIGHT_SUN", 5),
     ("COLOR", "Color", "Concrete, terracotta, and wool", "COLOR", 6),
-    ("DECOR", "Decor", "Nature, leaves, fences, metals, and decor", "ASSET_MANAGER", 7),
+    ("CONTAINER", "Utility", "Chests, barrels, furnaces, hoppers, and utility blocks", "PACKAGE", 7),
+    ("DECOR", "Decor", "Nature, leaves, fences, metals, and decor", "ASSET_MANAGER", 8),
 ]
 
 SHAPE_ITEMS: list[tuple[str, str, str]] = [
@@ -37,6 +38,9 @@ STATE_SCHEMA_ITEMS: list[tuple[str, str, str]] = [
     ("SLAB", "Slab (minecraft:vertical_half)", "Bedrock bottom/top slab"),
     ("PILLAR", "Pillar (pillar_axis)", "Bedrock x/y/z pillar axis"),
     ("CARDINAL", "Cardinal (minecraft:cardinal_direction)", "Bedrock north/east/south/west facing"),
+    ("BARREL", "Barrel (facing_direction + open_bit)", "Bedrock 6-way barrel orientation"),
+    ("DISPENSER", "Dispenser / Dropper (facing_direction + triggered_bit)", "Bedrock 6-way dispenser/dropper"),
+    ("HOPPER", "Hopper (facing_direction + toggle_bit)", "Bedrock hopper funnel direction"),
     ("LANTERN", "Lantern (hanging)", "Bedrock standing/hanging lantern"),
     ("TORCH", "Torch (torch_facing_direction=top)", "Bedrock floor torch"),
     ("LEAVES", "Leaves (persistent_bit=1)", "Non-decaying player-placed leaves"),
@@ -64,8 +68,19 @@ class FaceTextures:
         return cls(top_bottom, top_bottom, side, side, side, side, item_icon=item_icon)
 
     @classmethod
-    def top_bottom_side(cls, top: str, bottom: str, side: str) -> "FaceTextures":
-        return cls(top, bottom, side, side, side, side)
+    def top_bottom_side(cls, top: str, bottom: str, side: str, item_icon: str | None = None) -> "FaceTextures":
+        return cls(top, bottom, side, side, side, side, item_icon=item_icon)
+
+    @classmethod
+    def front_south(
+        cls,
+        top: str,
+        bottom: str,
+        side: str,
+        front: str,
+        item_icon: str | None = None,
+    ) -> "FaceTextures":
+        return cls(top, bottom, side, front, side, side, item_icon=item_icon)
 
     def unique_keys(self) -> set[str]:
         keys = {self.top, self.bottom, self.north, self.south, self.east, self.west}
@@ -76,12 +91,23 @@ class FaceTextures:
 
 # Maps canonical texture key -> Mojang/bedrock-samples resource_pack relative path (without extension)
 OFFICIAL_TEXTURE_PATHS: dict[str, str] = {
+    "amethyst_block": "textures/blocks/amethyst_block",
     "azalea_leaves": "textures/blocks/azalea_leaves",
     "bamboo_planks": "textures/blocks/bamboo_planks",
+    "barrel_bottom": "textures/blocks/barrel_bottom",
+    "barrel_side": "textures/blocks/barrel_side",
+    "barrel_top": "textures/blocks/barrel_top",
+    "bedrock": "textures/blocks/bedrock",
+    "blast_furnace_front_off": "textures/blocks/blast_furnace_front_off",
+    "blast_furnace_side": "textures/blocks/blast_furnace_side",
+    "blast_furnace_top": "textures/blocks/blast_furnace_top",
     "bookshelf": "textures/blocks/bookshelf",
     "brick": "textures/blocks/brick",
     "calcite": "textures/blocks/calcite",
     "cherry_planks": "textures/blocks/cherry_planks",
+    "chest_front": "textures/blocks/chest_front",
+    "chest_side": "textures/blocks/chest_side",
+    "chest_top": "textures/blocks/chest_top",
     "cobblestone": "textures/blocks/cobblestone",
     "cobblestone_mossy": "textures/blocks/cobblestone_mossy",
     "concrete_black": "textures/blocks/concrete_black",
@@ -95,10 +121,19 @@ OFFICIAL_TEXTURE_PATHS: dict[str, str] = {
     "concrete_white": "textures/blocks/concrete_white",
     "concrete_yellow": "textures/blocks/concrete_yellow",
     "copper_block": "textures/blocks/copper_block",
+    "crafting_table_front": "textures/blocks/crafting_table_front",
+    "crafting_table_side": "textures/blocks/crafting_table_side",
+    "crafting_table_top": "textures/blocks/crafting_table_top",
     "deepslate_bricks": "textures/blocks/deepslate/deepslate_bricks",
     "deepslate_tiles": "textures/blocks/deepslate/deepslate_tiles",
-    "polished_deepslate": "textures/blocks/deepslate/polished_deepslate",
+    "diamond_block": "textures/blocks/diamond_block",
     "dirt": "textures/blocks/dirt",
+    "dispenser_front_horizontal": "textures/blocks/dispenser_front_horizontal",
+    "dropper_front_horizontal": "textures/blocks/dropper_front_horizontal",
+    "emerald_block": "textures/blocks/emerald_block",
+    "furnace_front_off": "textures/blocks/furnace_front_off",
+    "furnace_side": "textures/blocks/furnace_side",
+    "furnace_top": "textures/blocks/furnace_top",
     "glass": "textures/blocks/glass",
     "glass_pane_top": "textures/blocks/glass_pane_top",
     "glass_white": "textures/blocks/glass_white",
@@ -106,10 +141,16 @@ OFFICIAL_TEXTURE_PATHS: dict[str, str] = {
     "gold_block": "textures/blocks/gold_block",
     "grass_carried": "textures/blocks/grass_carried",
     "grass_side_carried": "textures/blocks/grass_side_carried",
+    "gravel": "textures/blocks/gravel",
     "hardened_clay_stained_white": "textures/blocks/hardened_clay_stained_white",
+    "hopper_inside": "textures/blocks/hopper_inside",
+    "hopper_outside": "textures/blocks/hopper_outside",
+    "hopper_top": "textures/blocks/hopper_top",
     "iron_block": "textures/blocks/iron_block",
-    "lantern": "textures/blocks/lantern",
+    "item_hopper": "textures/items/hopper",
     "item_lantern": "textures/items/lantern",
+    "item_soul_lantern": "textures/items/soul_lantern",
+    "lantern": "textures/blocks/lantern",
     "leaves_oak_carried": "textures/blocks/leaves_oak_carried",
     "log_big_oak": "textures/blocks/log_big_oak",
     "log_big_oak_top": "textures/blocks/log_big_oak_top",
@@ -117,12 +158,14 @@ OFFICIAL_TEXTURE_PATHS: dict[str, str] = {
     "log_oak_top": "textures/blocks/log_oak_top",
     "log_spruce": "textures/blocks/log_spruce",
     "log_spruce_top": "textures/blocks/log_spruce_top",
+    "obsidian": "textures/blocks/obsidian",
     "ochre_froglight_side": "textures/blocks/ochre_froglight_side",
     "ochre_froglight_top": "textures/blocks/ochre_froglight_top",
     "planks_big_oak": "textures/blocks/planks_big_oak",
     "planks_birch": "textures/blocks/planks_birch",
     "planks_oak": "textures/blocks/planks_oak",
     "planks_spruce": "textures/blocks/planks_spruce",
+    "polished_deepslate": "textures/blocks/deepslate/polished_deepslate",
     "pumpkin_face_off": "textures/blocks/pumpkin_face_off",
     "pumpkin_side": "textures/blocks/pumpkin_side",
     "pumpkin_top": "textures/blocks/pumpkin_top",
@@ -130,13 +173,18 @@ OFFICIAL_TEXTURE_PATHS: dict[str, str] = {
     "quartz_block_lines_top": "textures/blocks/quartz_block_lines_top",
     "quartz_block_side": "textures/blocks/quartz_block_side",
     "quartz_block_top": "textures/blocks/quartz_block_top",
+    "sand": "textures/blocks/sand",
     "sandstone_bottom": "textures/blocks/sandstone_bottom",
     "sandstone_normal": "textures/blocks/sandstone_normal",
     "sandstone_top": "textures/blocks/sandstone_top",
     "sea_lantern": "textures/blocks/sea_lantern",
     "shroomlight": "textures/blocks/shroomlight",
+    "shulker_top_undyed": "textures/blocks/shulker_top_undyed",
+    "smoker_bottom": "textures/blocks/smoker_bottom",
+    "smoker_front_off": "textures/blocks/smoker_front_off",
+    "smoker_side": "textures/blocks/smoker_side",
+    "smoker_top": "textures/blocks/smoker_top",
     "soul_lantern": "textures/blocks/soul_lantern",
-    "item_soul_lantern": "textures/items/soul_lantern",
     "stone": "textures/blocks/stone",
     "stone_slab_side": "textures/blocks/stone_slab_side",
     "stone_slab_top": "textures/blocks/stone_slab_top",
@@ -150,6 +198,7 @@ OFFICIAL_TEXTURE_PATHS: dict[str, str] = {
     "stripped_spruce_log_top": "textures/blocks/stripped_spruce_log_top",
     "tinted_glass": "textures/blocks/tinted_glass",
     "torch_on": "textures/blocks/torch_on",
+    "trapped_chest_front": "textures/blocks/trapped_chest_front",
     "tuff_bricks": "textures/blocks/tuff_bricks",
     "wool_colored_blue": "textures/blocks/wool_colored_blue",
     "wool_colored_red": "textures/blocks/wool_colored_red",
@@ -173,9 +222,10 @@ class BlockDef:
 _U = FaceTextures.uniform
 _COL = FaceTextures.column
 _TBS = FaceTextures.top_bottom_side
+_FS = FaceTextures.front_south
 
 CATALOG: list[BlockDef] = [
-    # --- Stone & Masonry ---
+    # --- Stone, Masonry & Terrain ---
     BlockDef("minecraft:stone", "Stone", "STONE", "CUBE", "NONE", (0.49, 0.49, 0.49, 1.0), _U("stone")),
     BlockDef("minecraft:cobblestone", "Cobblestone", "STONE", "CUBE", "NONE", (0.45, 0.45, 0.45, 1.0), _U("cobblestone")),
     BlockDef("minecraft:mossy_cobblestone", "Mossy Cobblestone", "STONE", "CUBE", "NONE", (0.41, 0.48, 0.36, 1.0), _U("cobblestone_mossy")),
@@ -192,6 +242,10 @@ CATALOG: list[BlockDef] = [
     BlockDef("minecraft:quartz_block", "Quartz Block", "STONE", "CUBE", "NONE", (0.93, 0.91, 0.87, 1.0), _COL("quartz_block_top", "quartz_block_side")),
     BlockDef("minecraft:calcite", "Calcite", "STONE", "CUBE", "NONE", (0.88, 0.88, 0.86, 1.0), _U("calcite")),
     BlockDef("minecraft:tuff_bricks", "Tuff Bricks", "STONE", "CUBE", "NONE", (0.39, 0.40, 0.37, 1.0), _U("tuff_bricks")),
+    BlockDef("minecraft:sand", "Sand", "STONE", "CUBE", "NONE", (0.86, 0.81, 0.63, 1.0), _U("sand")),
+    BlockDef("minecraft:gravel", "Gravel", "STONE", "CUBE", "NONE", (0.51, 0.49, 0.49, 1.0), _U("gravel")),
+    BlockDef("minecraft:obsidian", "Obsidian", "STONE", "CUBE", "NONE", (0.08, 0.06, 0.14, 1.0), _U("obsidian")),
+    BlockDef("minecraft:bedrock", "Bedrock", "STONE", "CUBE", "NONE", (0.31, 0.31, 0.31, 1.0), _U("bedrock")),
     # --- Wood & Pillars ---
     BlockDef("minecraft:oak_planks", "Oak Planks", "WOOD", "CUBE", "NONE", (0.64, 0.51, 0.31, 1.0), _U("planks_oak")),
     BlockDef("minecraft:spruce_planks", "Spruce Planks", "WOOD", "CUBE", "NONE", (0.45, 0.33, 0.19, 1.0), _U("planks_spruce")),
@@ -250,6 +304,18 @@ CATALOG: list[BlockDef] = [
     BlockDef("minecraft:white_wool", "White Wool", "COLOR", "CUBE", "NONE", (0.91, 0.92, 0.92, 1.0), _U("wool_colored_white")),
     BlockDef("minecraft:red_wool", "Red Wool", "COLOR", "CUBE", "NONE", (0.63, 0.15, 0.13, 1.0), _U("wool_colored_red")),
     BlockDef("minecraft:blue_wool", "Blue Wool", "COLOR", "CUBE", "NONE", (0.21, 0.22, 0.62, 1.0), _U("wool_colored_blue")),
+    # --- Containers & Utility ---
+    BlockDef("minecraft:chest", "Chest", "CONTAINER", "CUBE", "CARDINAL", (0.64, 0.45, 0.18, 1.0), _FS("chest_top", "chest_top", "chest_side", "chest_front")),
+    BlockDef("minecraft:trapped_chest", "Trapped Chest", "CONTAINER", "CUBE", "CARDINAL", (0.66, 0.42, 0.17, 1.0), _FS("chest_top", "chest_top", "chest_side", "trapped_chest_front")),
+    BlockDef("minecraft:barrel", "Barrel", "CONTAINER", "CUBE", "BARREL", (0.53, 0.39, 0.23, 1.0), _TBS("barrel_top", "barrel_bottom", "barrel_side")),
+    BlockDef("minecraft:undyed_shulker_box", "Shulker Box", "CONTAINER", "CUBE", "NONE", (0.58, 0.41, 0.58, 1.0), _U("shulker_top_undyed")),
+    BlockDef("minecraft:furnace", "Furnace", "CONTAINER", "CUBE", "CARDINAL", (0.46, 0.46, 0.46, 1.0), _FS("furnace_top", "furnace_top", "furnace_side", "furnace_front_off")),
+    BlockDef("minecraft:blast_furnace", "Blast Furnace", "CONTAINER", "CUBE", "CARDINAL", (0.37, 0.37, 0.39, 1.0), _FS("blast_furnace_top", "blast_furnace_top", "blast_furnace_side", "blast_furnace_front_off")),
+    BlockDef("minecraft:smoker", "Smoker", "CONTAINER", "CUBE", "CARDINAL", (0.41, 0.36, 0.31, 1.0), _FS("smoker_top", "smoker_bottom", "smoker_side", "smoker_front_off")),
+    BlockDef("minecraft:dispenser", "Dispenser", "CONTAINER", "CUBE", "DISPENSER", (0.47, 0.47, 0.47, 1.0), _FS("furnace_top", "furnace_top", "furnace_side", "dispenser_front_horizontal")),
+    BlockDef("minecraft:dropper", "Dropper", "CONTAINER", "CUBE", "DISPENSER", (0.47, 0.47, 0.47, 1.0), _FS("furnace_top", "furnace_top", "furnace_side", "dropper_front_horizontal")),
+    BlockDef("minecraft:hopper", "Hopper", "CONTAINER", "CUBE", "HOPPER", (0.32, 0.32, 0.34, 1.0), _TBS("hopper_top", "hopper_inside", "hopper_outside", item_icon="item_hopper")),
+    BlockDef("minecraft:crafting_table", "Crafting Table", "CONTAINER", "CUBE", "NONE", (0.58, 0.40, 0.23, 1.0), _FS("crafting_table_top", "planks_oak", "crafting_table_side", "crafting_table_front")),
     # --- Nature & Decor ---
     BlockDef("minecraft:grass_block", "Grass Block", "DECOR", "CUBE", "NONE", (0.36, 0.62, 0.22, 1.0), _TBS("grass_carried", "dirt", "grass_side_carried")),
     BlockDef("minecraft:dirt", "Dirt", "DECOR", "CUBE", "NONE", (0.52, 0.37, 0.25, 1.0), _U("dirt")),
@@ -261,7 +327,10 @@ CATALOG: list[BlockDef] = [
     BlockDef("minecraft:iron_block", "Iron Block", "DECOR", "CUBE", "NONE", (0.85, 0.85, 0.86, 1.0), _U("iron_block")),
     BlockDef("minecraft:gold_block", "Gold Block", "DECOR", "CUBE", "NONE", (0.96, 0.81, 0.23, 1.0), _U("gold_block")),
     BlockDef("minecraft:copper_block", "Copper Block", "DECOR", "CUBE", "NONE", (0.75, 0.42, 0.30, 1.0), _U("copper_block")),
-    BlockDef("minecraft:carved_pumpkin", "Carved Pumpkin", "DECOR", "CUBE", "CARDINAL", (0.79, 0.45, 0.09, 1.0), FaceTextures("pumpkin_top", "pumpkin_top", "pumpkin_side", "pumpkin_face_off", "pumpkin_side", "pumpkin_side")),
+    BlockDef("minecraft:amethyst_block", "Amethyst Block", "DECOR", "CUBE", "NONE", (0.54, 0.38, 0.77, 1.0), _U("amethyst_block")),
+    BlockDef("minecraft:emerald_block", "Emerald Block", "DECOR", "CUBE", "NONE", (0.17, 0.78, 0.36, 1.0), _U("emerald_block")),
+    BlockDef("minecraft:diamond_block", "Diamond Block", "DECOR", "CUBE", "NONE", (0.39, 0.89, 0.88, 1.0), _U("diamond_block")),
+    BlockDef("minecraft:carved_pumpkin", "Carved Pumpkin", "DECOR", "CUBE", "CARDINAL", (0.79, 0.45, 0.09, 1.0), _FS("pumpkin_top", "pumpkin_top", "pumpkin_side", "pumpkin_face_off")),
 ]
 
 BLOCKS_BY_ID: dict[str, int] = {block.block_id: idx for idx, block in enumerate(CATALOG)}
@@ -272,19 +341,13 @@ _STAIR_WEIRDO_DIRECTION = {
     2: 2,  # South (-Y in Blender, +Z in MC)
     3: 1,  # West  (-X in Blender, -X in MC)
 }
+_WEIRDO_TO_FACING = {v: k for k, v in _STAIR_WEIRDO_DIRECTION.items()}
 
-_CARDINAL_NAMES = {
-    0: "north",
-    1: "east",
-    2: "south",
-    3: "west",
-}
+_CARDINAL_NAMES = {0: "north", 1: "east", 2: "south", 3: "west"}
+_CARDINAL_TO_FACING = {v: k for k, v in _CARDINAL_NAMES.items()}
 
-_PILLAR_AXES = {
-    0: "y",
-    1: "x",
-    2: "z",
-}
+_PILLAR_AXES = {0: "y", 1: "x", 2: "z"}
+_PILLAR_TO_AXIS = {v: k for k, v in _PILLAR_AXES.items()}
 
 _YAW_RADIANS = {
     0: 0.0,
@@ -293,17 +356,27 @@ _YAW_RADIANS = {
     3: math.pi * 0.5,
 }
 
+# For front-south cubes (chest, furnace, carved_pumpkin: default unrotated front is -Y = South -> facing 2)
+_FRONT_SOUTH_YAW = {
+    2: 0.0,            # South (-Y)
+    1: math.pi * 0.5,  # East  (+X)
+    0: math.pi,        # North (+Y)
+    3: -math.pi * 0.5, # West  (-X)
+}
+
 
 def build_bedrock_states(
     state_schema: str,
     facing: int = 0,
     vertical_half: int = 0,
     pillar_axis: int = 0,
+    six_dir: int = 1,
 ) -> TagCompound:
     """Build the exact Bedrock 1.21+ NBT block state compound for a block schema."""
     facing_norm = int(facing) % 4
     half_norm = 1 if int(vertical_half) else 0
     axis_norm = int(pillar_axis) % 3
+    dir6 = max(0, min(5, int(six_dir)))
 
     if state_schema == "NONE":
         return TagCompound({})
@@ -315,42 +388,24 @@ def build_bedrock_states(
             }
         )
     if state_schema == "SLAB":
-        return TagCompound(
-            {
-                "minecraft:vertical_half": TagString("top" if half_norm else "bottom"),
-            }
-        )
+        return TagCompound({"minecraft:vertical_half": TagString("top" if half_norm else "bottom")})
     if state_schema == "PILLAR":
-        return TagCompound(
-            {
-                "pillar_axis": TagString(_PILLAR_AXES[axis_norm]),
-            }
-        )
+        return TagCompound({"pillar_axis": TagString(_PILLAR_AXES[axis_norm])})
     if state_schema == "CARDINAL":
-        return TagCompound(
-            {
-                "minecraft:cardinal_direction": TagString(_CARDINAL_NAMES[facing_norm]),
-            }
-        )
+        return TagCompound({"minecraft:cardinal_direction": TagString(_CARDINAL_NAMES[facing_norm])})
+    if state_schema == "BARREL":
+        return TagCompound({"facing_direction": TagInt(dir6), "open_bit": TagByte(0)})
+    if state_schema == "DISPENSER":
+        return TagCompound({"facing_direction": TagInt(dir6), "triggered_bit": TagByte(0)})
+    if state_schema == "HOPPER":
+        hopper_dir = 0 if dir6 == 1 else dir6  # Hoppers cannot point up
+        return TagCompound({"facing_direction": TagInt(hopper_dir), "toggle_bit": TagByte(0)})
     if state_schema == "LANTERN":
-        return TagCompound(
-            {
-                "hanging": TagByte(half_norm),
-            }
-        )
+        return TagCompound({"hanging": TagByte(half_norm)})
     if state_schema == "TORCH":
-        return TagCompound(
-            {
-                "torch_facing_direction": TagString("top"),
-            }
-        )
+        return TagCompound({"torch_facing_direction": TagString("top")})
     if state_schema == "LEAVES":
-        return TagCompound(
-            {
-                "persistent_bit": TagByte(1),
-                "update_bit": TagByte(0),
-            }
-        )
+        return TagCompound({"persistent_bit": TagByte(1), "update_bit": TagByte(0)})
     raise ValueError(f"Unsupported Bedrock block state schema: {state_schema!r}")
 
 
@@ -359,6 +414,8 @@ def compute_instance_euler(
     facing: int = 0,
     vertical_half: int = 0,
     pillar_axis: int = 0,
+    state_schema: str = "NONE",
+    six_dir: int = 1,
 ) -> tuple[float, float, float]:
     """Compute Blender XYZ Euler radians matching Bedrock block orientation inside [-0.5, 0.5]^3."""
     facing_norm = int(facing) % 4
@@ -367,22 +424,114 @@ def compute_instance_euler(
     yaw = _YAW_RADIANS[facing_norm]
 
     if shape == "STAIR":
-        ry = math.pi if half_norm else 0.0
-        return (0.0, ry, yaw)
+        return (0.0, math.pi if half_norm else 0.0, yaw)
     if shape == "SLAB":
-        ry = math.pi if half_norm else 0.0
-        return (0.0, ry, 0.0)
+        return (0.0, math.pi if half_norm else 0.0, 0.0)
     if shape == "PILLAR":
-        if axis_norm == 1:  # Minecraft X (East-West) -> Blender X
+        if axis_norm == 1:
             return (0.0, math.pi * 0.5, 0.0)
-        if axis_norm == 2:  # Minecraft Z (North-South) -> Blender Y
+        if axis_norm == 2:
             return (-math.pi * 0.5, 0.0, 0.0)
         return (0.0, 0.0, 0.0)
     if shape == "PANE":
         return (0.0, 0.0, yaw)
     if shape == "LANTERN":
         return (0.0, math.pi if half_norm else 0.0, 0.0)
+    if state_schema == "CARDINAL":
+        return (0.0, 0.0, _FRONT_SOUTH_YAW[facing_norm])
+    if state_schema == "BARREL":
+        # Barrel lid is +Z by default (six_dir=1=up)
+        barrel_eulers = {
+            0: (math.pi, 0.0, 0.0),         # down (-Z)
+            1: (0.0, 0.0, 0.0),             # up (+Z)
+            2: (-math.pi * 0.5, 0.0, 0.0),  # north (+Y)
+            3: (math.pi * 0.5, 0.0, 0.0),   # south (-Y)
+            4: (0.0, -math.pi * 0.5, 0.0),  # west (-X)
+            5: (0.0, math.pi * 0.5, 0.0),   # east (+X)
+        }
+        return barrel_eulers.get(six_dir, (0.0, 0.0, 0.0))
+    if state_schema == "DISPENSER":
+        # Dispenser/Dropper mouth is -Y by default (six_dir=3=south)
+        disp_eulers = {
+            0: (-math.pi * 0.5, 0.0, 0.0),  # down (-Z)
+            1: (math.pi * 0.5, 0.0, 0.0),   # up (+Z)
+            2: (0.0, 0.0, math.pi),         # north (+Y)
+            3: (0.0, 0.0, 0.0),             # south (-Y)
+            4: (0.0, 0.0, -math.pi * 0.5),  # west (-X)
+            5: (0.0, 0.0, math.pi * 0.5),   # east (+X)
+        }
+        return disp_eulers.get(six_dir, (0.0, 0.0, 0.0))
     return (0.0, 0.0, 0.0)
+
+
+def bedrock_states_to_blender_euler(
+    shape: str,
+    state_schema: str,
+    states: TagCompound,
+) -> tuple[float, float, float]:
+    """Convert imported Bedrock NBT block states into Blender XYZ Euler radians."""
+    facing = 2  # Default South for front-facing blocks
+    half = 0
+    axis = 0
+    six_dir = 1 if state_schema == "BARREL" else (0 if state_schema == "HOPPER" else 3)
+
+    if "weirdo_direction" in states and isinstance(states["weirdo_direction"], TagInt):
+        facing = _WEIRDO_TO_FACING.get(states["weirdo_direction"].value, 0)
+    if "upside_down_bit" in states and isinstance(states["upside_down_bit"], TagByte):
+        half = 1 if states["upside_down_bit"].value else 0
+    if "minecraft:vertical_half" in states and isinstance(states["minecraft:vertical_half"], TagString):
+        half = 1 if states["minecraft:vertical_half"].value == "top" else 0
+    if "pillar_axis" in states and isinstance(states["pillar_axis"], TagString):
+        axis = _PILLAR_TO_AXIS.get(states["pillar_axis"].value, 0)
+    if "minecraft:cardinal_direction" in states and isinstance(states["minecraft:cardinal_direction"], TagString):
+        facing = _CARDINAL_TO_FACING.get(states["minecraft:cardinal_direction"].value, 2)
+    if "facing_direction" in states and isinstance(states["facing_direction"], TagInt):
+        six_dir = states["facing_direction"].value
+        fdir_to_card = {2: 0, 5: 1, 3: 2, 4: 3}
+        if six_dir in fdir_to_card:
+            facing = fdir_to_card[six_dir]
+    if "hanging" in states and isinstance(states["hanging"], TagByte):
+        half = 1 if states["hanging"].value else 0
+
+    return compute_instance_euler(
+        shape=shape,
+        facing=facing,
+        vertical_half=half,
+        pillar_axis=axis,
+        state_schema=state_schema,
+        six_dir=six_dir,
+    )
+
+
+def update_raw_states_with_orientation(
+    raw_states: TagCompound,
+    facing: int,
+    vertical_half: int,
+    pillar_axis: int,
+    six_dir: int,
+) -> TagCompound:
+    """Clone raw imported Bedrock states and update only directional keys after a Blender rotation."""
+    updated = clone_nbt_compound(raw_states)
+    facing_norm = int(facing) % 4
+    half_norm = 1 if int(vertical_half) else 0
+    axis_norm = int(pillar_axis) % 3
+    dir6 = max(0, min(5, int(six_dir)))
+
+    if "weirdo_direction" in updated:
+        updated["weirdo_direction"] = TagInt(_STAIR_WEIRDO_DIRECTION[facing_norm])
+    if "upside_down_bit" in updated:
+        updated["upside_down_bit"] = TagByte(half_norm)
+    if "minecraft:vertical_half" in updated:
+        updated["minecraft:vertical_half"] = TagString("top" if half_norm else "bottom")
+    if "pillar_axis" in updated:
+        updated["pillar_axis"] = TagString(_PILLAR_AXES[axis_norm])
+    if "minecraft:cardinal_direction" in updated:
+        updated["minecraft:cardinal_direction"] = TagString(_CARDINAL_NAMES[facing_norm])
+    if "facing_direction" in updated:
+        updated["facing_direction"] = TagInt(dir6)
+    if "hanging" in updated:
+        updated["hanging"] = TagByte(half_norm)
+    return updated
 
 
 def nearest_catalog_block(rgba: tuple[float, float, float, float]) -> int:
@@ -392,6 +541,8 @@ def nearest_catalog_block(rgba: tuple[float, float, float, float]) -> int:
     best_dist = float("inf")
     for idx, block in enumerate(CATALOG):
         if block.shape != "CUBE" or block.emission > 0.0 or block.alpha_mode != "OPAQUE":
+            continue
+        if block.category == "CONTAINER":
             continue
         br, bg, bb = block.color[0], block.color[1], block.color[2]
         dist = (r - br) ** 2 + (g - bg) ** 2 + (b - bb) ** 2

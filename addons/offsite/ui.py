@@ -1,4 +1,4 @@
-"""Image-led Blender UI panels using official Minecraft icons and native Shift+A Add menu integration."""
+"""Image-led Blender UI panels: Official Minecraft icon palette, Map/Realm import, container status, and export."""
 
 from __future__ import annotations
 
@@ -14,10 +14,17 @@ from bpy.props import (
     StringProperty,
 )
 
+from . import realms_client
 from .catalog import CATEGORIES, SHAPE_ITEMS, STATE_SCHEMA_ITEMS
 from .icons import get_icon_id
 from .mcpack import ANIMATION_MODES, sanitize_slug
-from .scene_grid import count_offsite_blocks, get_all_block_defs, get_block_def, is_offsite_block_object
+from .scene_grid import (
+    count_offsite_blocks,
+    count_preserved_containers,
+    get_all_block_defs,
+    get_block_def,
+    is_offsite_block_object,
+)
 
 _ANCHOR_ITEMS = [
     ("ORIGIN", "Blender Origin (0,0,0) -> Target", "Blender (0,0,0) lands at exact Minecraft Target (X,Y,Z)"),
@@ -25,13 +32,25 @@ _ANCHOR_ITEMS = [
 ]
 
 _EMPTY_SPACE_ITEMS = [
-    ("KEEP_TERRAIN", "Preserve Terrain (Void)", "Leave empty cells untouched (-1 structure void)"),
-    ("CARVE_AIR", "Carve Interior (Air)", "Overwrite empty bounding-box cells with minecraft:air"),
+    ("KEEP_TERRAIN", "Preserve Terrain (Void)", "Leave unimported empty cells untouched (-1 structure void)"),
+    ("CARVE_AIR", "Carve Entire Box (Air)", "Overwrite all empty bounding-box cells with minecraft:air"),
 ]
 
 _CLICK_ACTION_ITEMS = [
     ("ADD", "Add", "Clicking a block icon adds it at the 3D Cursor (native Shift+A workflow)", "ADD", 0),
     ("REPLACE", "Swap", "Clicking a block icon swaps all selected Offsite blocks to that type", "UV_SYNC_SELECT", 1),
+]
+
+_IMPORT_SOURCE_ITEMS = [
+    ("WORLD_DIR", "World Folder", "Local Bedrock world or downloaded Realm world folder (contains db/)", "FILE_FOLDER", 0),
+    ("ARCHIVE_FILE", ".mcworld / .mcstructure", "Bedrock .mcworld archive or .mcstructure file", "PACKAGE", 1),
+    ("REALM_CLOUD", "Realm Cloud", "Sign in with Xbox/Microsoft to download a Realm map directly", "WORLD", 2),
+]
+
+_DIMENSION_ITEMS = [
+    ("0", "Overworld", "Bedrock Overworld (Y: -64..319)"),
+    ("1", "Nether", "Bedrock Nether (Y: 0..127)"),
+    ("2", "The End", "Bedrock The End (Y: 0..255)"),
 ]
 
 # Module-level cache prevents Blender C-RNA dangling string pointers on dynamic EnumProperty callbacks
@@ -80,11 +99,27 @@ class OffsiteObjectProps(bpy.types.PropertyGroup):
         description="Place water in Layer 1 of this block inside Minecraft Bedrock",
         default=False,
     )
+    raw_states_b64: StringProperty(
+        name="Raw Bedrock States (NBT)",
+        description="Lossless base64 Little-Endian NBT compound of imported Bedrock block states",
+        default="",
+    )
+    block_entity_b64: StringProperty(
+        name="BlockEntity Data (NBT)",
+        description="Lossless base64 Little-Endian NBT compound preserving container items, signs, and special block data",
+        default="",
+    )
+    block_entity_summary: StringProperty(
+        name="Special Status Summary",
+        description="Human-readable summary of preserved container/special block entity status",
+        default="",
+    )
+    imported_rot_euler: FloatVectorProperty(name="Imported Rotation", size=3, default=(0.0, 0.0, 0.0))
 
 
 class OffsiteCustomBlockItem(bpy.types.PropertyGroup):
-    block_id: StringProperty(name="Block ID", default="minecraft:amethyst_block")
-    label: StringProperty(name="Label", default="Amethyst Block")
+    block_id: StringProperty(name="Block ID", default="minecraft:crying_obsidian")
+    label: StringProperty(name="Label", default="Crying Obsidian")
     shape: EnumProperty(name="Shape", items=SHAPE_ITEMS, default="CUBE")
     state_schema: EnumProperty(name="State Schema", items=STATE_SCHEMA_ITEMS, default="NONE")
     color: FloatVectorProperty(
@@ -95,6 +130,17 @@ class OffsiteCustomBlockItem(bpy.types.PropertyGroup):
         max=1.0,
         default=(0.55, 0.36, 0.78),
     )
+
+
+class OffsiteDetectedWorldItem(bpy.types.PropertyGroup):
+    name: StringProperty(name="World Name", default="")
+    path: StringProperty(name="World Path", default="")
+
+
+class OffsiteCloudRealmItem(bpy.types.PropertyGroup):
+    realm_id: IntProperty(name="Realm ID", default=0)
+    name: StringProperty(name="Realm Name", default="")
+    active_slot: IntProperty(name="Active Slot", default=1)
 
 
 class OffsiteSceneSettings(bpy.types.PropertyGroup):
@@ -116,7 +162,7 @@ class OffsiteSceneSettings(bpy.types.PropertyGroup):
 
     # Custom block creator
     custom_blocks: CollectionProperty(type=OffsiteCustomBlockItem)
-    custom_block_id: StringProperty(name="Block ID", default="minecraft:amethyst_block")
+    custom_block_id: StringProperty(name="Block ID", default="minecraft:crying_obsidian")
     custom_block_label: StringProperty(name="Label", default="")
     custom_block_shape: EnumProperty(name="Shape", items=SHAPE_ITEMS, default="CUBE")
     custom_block_schema: EnumProperty(name="State Schema", items=STATE_SCHEMA_ITEMS, default="NONE")
@@ -129,19 +175,52 @@ class OffsiteSceneSettings(bpy.types.PropertyGroup):
         default=(0.55, 0.36, 0.78),
     )
 
+    # Map & Realm region import settings
+    import_source_mode: EnumProperty(name="Source", items=_IMPORT_SOURCE_ITEMS, default="WORLD_DIR")
+    import_world_dir: StringProperty(name="World Folder", subtype="DIR_PATH", default="")
+    import_archive_path: StringProperty(name="Map File", subtype="FILE_PATH", default="")
+    import_dimension: EnumProperty(name="Dimension", items=_DIMENSION_ITEMS, default="0")
+    import_min: IntVectorProperty(name="From (X1, Y1, Z1)", size=3, default=(-16, 60, -16))
+    import_max: IntVectorProperty(name="To (X2, Y2, Z2)", size=3, default=(16, 80, 16))
+    import_use_structure_bounds: BoolProperty(
+        name="Use Full Structure Bounds",
+        description="When importing .mcstructure, import the entire file instead of cropping to From..To",
+        default=True,
+    )
+    import_clear_existing: BoolProperty(
+        name="Clear Existing Blocks on Import",
+        description="Remove previously placed Offsite blocks before importing the selected map region",
+        default=True,
+    )
+    detected_worlds: CollectionProperty(type=OffsiteDetectedWorldItem)
+
+    # Cloud Realms download state
+    cloud_realms: CollectionProperty(type=OffsiteCloudRealmItem)
+    selected_realm_id: IntProperty(name="Selected Realm ID", default=0)
+    selected_realm_slot: IntProperty(name="Selected Realm Slot", default=1)
+    realm_device_code: StringProperty(name="Device Code", default="")
+    realm_device_uri: StringProperty(name="Device URI", default="")
+    realm_status_text: StringProperty(name="Realm Status", default="")
+    realm_cached_mcworld: StringProperty(name="Cached Realm .mcworld", default="")
+
+    # Imported region tracking (drives region-scoped replacement on export back)
+    has_imported_region: BoolProperty(name="Has Imported Region", default=False)
+    replace_imported_region: BoolProperty(
+        name="Replace Edited & Deleted Blocks",
+        description="Write minecraft:air for deleted blocks inside the imported coordinate range while keeping surrounding terrain untouched",
+        default=True,
+    )
+    imported_min: IntVectorProperty(name="Imported Min", size=3, default=(0, 64, 0))
+    imported_max: IntVectorProperty(name="Imported Max", size=3, default=(0, 64, 0))
+    imported_dimension: EnumProperty(name="Imported Dimension", items=_DIMENSION_ITEMS, default="0")
+    imported_source_kind: StringProperty(name="Imported Source Kind", default="")
+    imported_source_path: StringProperty(name="Imported Source Path", default="")
+
     # Box fill & mesh voxelizer
     box_min: IntVectorProperty(name="Min", size=3, default=(0, 0, 0))
     box_max: IntVectorProperty(name="Max", size=3, default=(4, 4, 0))
-    voxelize_fill_interior: BoolProperty(
-        name="Fill Interior",
-        description="Fill interior voxels inside closed meshes (unchecked = hollow shell)",
-        default=False,
-    )
-    voxelize_match_color: BoolProperty(
-        name="Match Material Color",
-        description="Map each mesh polygon's material color to the nearest catalog block",
-        default=True,
-    )
+    voxelize_fill_interior: BoolProperty(name="Fill Interior", default=False)
+    voxelize_match_color: BoolProperty(name="Match Material Color", default=True)
 
     # Realm Behavior Pack export settings
     pack_name: StringProperty(name="Pack Name", default="Offsite Build")
@@ -154,21 +233,9 @@ class OffsiteSceneSettings(bpy.types.PropertyGroup):
     empty_space_mode: EnumProperty(name="Empty Cells", items=_EMPTY_SPACE_ITEMS, default="KEEP_TERRAIN")
     animation_mode: EnumProperty(name="Animation", items=ANIMATION_MODES, default="none")
     animation_seconds: FloatProperty(name="Duration (s)", min=0.0, max=60.0, default=1.0)
-    validate_overworld_height: BoolProperty(
-        name="Overworld Y Guard (-64..319)",
-        description="Reject exports outside Overworld build height",
-        default=True,
-    )
-    deterministic_uuid: BoolProperty(
-        name="Stable Pack UUID",
-        description="Derive deterministic UUIDs from slug so version bumps upgrade the Realm pack cleanly",
-        default=True,
-    )
-    also_export_unpacked: BoolProperty(
-        name="Also Write Unpacked Folder",
-        description="Write an unzipped Behavior Pack folder alongside the .mcpack archive",
-        default=False,
-    )
+    validate_overworld_height: BoolProperty(name="Overworld Y Guard (-64..319)", default=True)
+    deterministic_uuid: BoolProperty(name="Stable Pack UUID", default=True)
+    also_export_unpacked: BoolProperty(name="Also Write Unpacked Folder", default=False)
 
     # Last export feedback
     last_export_path: StringProperty(name="Last Export Path", default="")
@@ -189,8 +256,8 @@ class VIEW3D_PT_offsite_palette(bpy.types.Panel):
         settings = scene.offsite
         bdef = get_block_def(scene, settings.active_block_id)
         block_count = count_offsite_blocks(scene)
+        container_count = count_preserved_containers(scene)
 
-        # Hero visual active block icon preview + native quick actions
         hero = layout.box()
         split = hero.split(factor=0.42, align=True)
         left = split.column(align=True)
@@ -204,7 +271,8 @@ class VIEW3D_PT_offsite_palette(bpy.types.Panel):
 
         right = split.column(align=True)
         right.label(text=bdef.label)
-        right.label(text=f"{block_count} blocks", icon="MESH_CUBE")
+        stats_txt = f"{block_count} blocks" + (f" ({container_count} BE)" if container_count else "")
+        right.label(text=stats_txt, icon="MESH_CUBE")
 
         act_row = right.row(align=True)
         act_row.scale_y = 1.2
@@ -226,10 +294,13 @@ class VIEW3D_PT_offsite_palette(bpy.types.Panel):
         )
         snap_row.operator("offsite.init_session", text="", icon="FILE_REFRESH")
 
-        # Selected object waterlogged toggle when inspecting an Offsite block
+        # Selected block properties & preserved container/BlockEntity status badge
         active_obj = context.active_object
         if is_offsite_block_object(active_obj):
             hero.prop(active_obj.offsite_block, "waterlogged", icon="MOD_FLUIDSIM")
+            if active_obj.offsite_block.block_entity_summary:
+                be_box = hero.box()
+                be_box.label(text=active_obj.offsite_block.block_entity_summary, icon="PACKAGE")
 
         # Click mode & icon-only category bar
         mode_row = layout.row(align=True)
@@ -240,7 +311,7 @@ class VIEW3D_PT_offsite_palette(bpy.types.Panel):
 
         layout.prop(settings, "search_filter", text="", icon="VIEWZOOM")
 
-        # Image-led Creative Inventory Icon Grid (no text labels on block tiles)
+        # Image-led Creative Inventory Icon Grid
         query = settings.search_filter.strip().lower()
         cat = settings.category_filter
         all_defs = get_all_block_defs(scene)
@@ -269,10 +340,80 @@ class VIEW3D_PT_offsite_palette(bpy.types.Panel):
             op.force_add = False
             op.force_replace = False
 
-        # Compact native Blender workflow hint + quick starter/clear icons
         foot = layout.row(align=True)
         foot.operator("offsite.load_sample_pavilion", text="Pavilion", icon="HOME")
         foot.operator("offsite.clear_build", text="", icon="TRASH")
+
+
+class VIEW3D_PT_offsite_import(bpy.types.Panel):
+    bl_label = "Import Map / Realm Region"
+    bl_idname = "VIEW3D_PT_offsite_import"
+    bl_space_type = "VIEW_3D"
+    bl_region_type = "UI"
+    bl_category = "Offsite"
+
+    def draw(self, context: bpy.types.Context) -> None:
+        layout = self.layout
+        settings = context.scene.offsite
+
+        src_row = layout.row(align=True)
+        src_row.prop(settings, "import_source_mode", expand=True)
+
+        src_box = layout.box()
+        if settings.import_source_mode == "WORLD_DIR":
+            src_box.prop(settings, "import_world_dir", text="")
+            src_box.operator("offsite.scan_local_worlds", text="Scan Local / Downloaded Realms", icon="VIEWZOOM")
+            for w in settings.detected_worlds[:6]:
+                op = src_box.operator(
+                    "offsite.use_detected_world",
+                    text=w.name,
+                    icon="WORLD",
+                    depress=(settings.import_world_dir == w.path),
+                )
+                op.world_path = w.path
+        elif settings.import_source_mode == "ARCHIVE_FILE":
+            src_box.prop(settings, "import_archive_path", text="")
+            if settings.import_archive_path.lower().endswith(".mcstructure"):
+                src_box.prop(settings, "import_use_structure_bounds")
+        else:  # REALM_CLOUD
+            signed_in = realms_client.is_signed_in()
+            auth_row = src_box.row(align=True)
+            auth_row.operator(
+                "offsite.realm_start_login",
+                text="Sign In" if not signed_in else "Re-Auth",
+                icon="URL",
+            )
+            auth_row.operator(
+                "offsite.realm_complete_login",
+                text="Refresh Realms" if signed_in and not settings.realm_device_code else "Complete Sign-In",
+                icon="FILE_REFRESH",
+            )
+            if settings.realm_device_code:
+                src_box.label(text=f"Code: {settings.realm_device_code} ({settings.realm_device_uri})", icon="KEYINGSET")
+            if settings.realm_status_text:
+                src_box.label(text=settings.realm_status_text)
+            for r in settings.cloud_realms:
+                op = src_box.operator(
+                    "offsite.select_cloud_realm",
+                    text=f"{r.name} (Slot {r.active_slot})",
+                    icon="WORLD",
+                    depress=(settings.selected_realm_id == r.realm_id),
+                )
+                op.realm_id = r.realm_id
+                op.active_slot = r.active_slot
+
+        coord_box = layout.box()
+        coord_box.prop(settings, "import_dimension", text="Dim")
+        coord_box.prop(settings, "import_min")
+        coord_box.prop(settings, "import_max")
+        coord_box.prop(settings, "import_clear_existing")
+
+        col = layout.column(align=True)
+        col.scale_y = 1.25
+        if settings.import_source_mode == "REALM_CLOUD":
+            col.operator("offsite.realm_download_import", text="Download Realm & Import Region", icon="IMPORT")
+        else:
+            col.operator("offsite.import_map_region", text="Import Map Region", icon="IMPORT")
 
 
 class VIEW3D_PT_offsite_tools(bpy.types.Panel):
@@ -316,7 +457,7 @@ class VIEW3D_PT_offsite_tools(bpy.types.Panel):
 
 
 class VIEW3D_PT_offsite_export(bpy.types.Panel):
-    bl_label = "Realm Behavior Pack Export"
+    bl_label = "Export / Replace Back"
     bl_idname = "VIEW3D_PT_offsite_export"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
@@ -325,6 +466,13 @@ class VIEW3D_PT_offsite_export(bpy.types.Panel):
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout
         settings = context.scene.offsite
+
+        if settings.has_imported_region:
+            reg_box = layout.box()
+            rmin = tuple(settings.imported_min)
+            rmax = tuple(settings.imported_max)
+            reg_box.label(text=f"Imported: {rmin}..{rmax}", icon="CHECKMARK")
+            reg_box.prop(settings, "replace_imported_region")
 
         layout.prop(settings, "pack_name")
         layout.prop(settings, "build_slug")
@@ -349,7 +497,11 @@ class VIEW3D_PT_offsite_export(bpy.types.Panel):
 
         col = layout.column(align=True)
         col.scale_y = 1.3
-        col.operator("offsite.export_mcpack", text="Export .mcpack for Realm", icon="EXPORT")
+        exp_label = "Export .mcpack (Replace on Realm)" if (settings.has_imported_region and settings.replace_imported_region) else "Export .mcpack for Realm"
+        col.operator("offsite.export_mcpack", text=exp_label, icon="EXPORT")
+
+        if settings.has_imported_region and settings.imported_source_kind in ("WORLD_DIR", "MCWORLD"):
+            layout.operator("offsite.export_back_world", text="Patch Local World / .mcworld Directly", icon="FILE_TICK")
 
         slug = sanitize_slug(settings.build_slug or settings.pack_name, fallback="build")
         deploy_cmd = settings.last_deploy_command or f"/function offsite/{slug}/deploy"
@@ -417,8 +569,11 @@ def draw_shift_a_menu(self, context: bpy.types.Context) -> None:
 CLASSES = (
     OffsiteObjectProps,
     OffsiteCustomBlockItem,
+    OffsiteDetectedWorldItem,
+    OffsiteCloudRealmItem,
     OffsiteSceneSettings,
     VIEW3D_PT_offsite_palette,
+    VIEW3D_PT_offsite_import,
     VIEW3D_PT_offsite_tools,
     VIEW3D_PT_offsite_export,
     *_CATEGORY_MENUS,

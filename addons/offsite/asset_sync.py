@@ -406,7 +406,7 @@ def generate_block_icon_file(
     ICONS_DIR.mkdir(parents=True, exist_ok=True)
     ft = block_def.textures
 
-    if block_def.shape in ("LANTERN", "TORCH") and ft.item_icon and ft.item_icon in tex_cache:
+    if (block_def.shape in ("LANTERN", "TORCH") or ft.item_icon == "item_hopper") and ft.item_icon and ft.item_icon in tex_cache:
         w, h, rgba = tex_cache[ft.item_icon]
         icon_rgba = _upscale_nearest_rgba(w, h, rgba, out_size=64, margin=4)
     elif block_def.shape == "PANE":

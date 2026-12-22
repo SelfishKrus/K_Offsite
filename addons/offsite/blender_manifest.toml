@@ -1,9 +1,9 @@
 schema_version = "1.0.0"
 
 id = "offsite"
-version = "0.2.0"
+version = "0.3.0"
 name = "Offsite"
-tagline = "Build with Bedrock blocks and export Realm behavior packs"
+tagline = "Build, import Bedrock/Realm maps, and export behavior packs"
 maintainer = "SelfishKrus"
 type = "add-on"
 
@@ -17,5 +17,5 @@ website = "https://github.com/SelfishKrus/K_Offsite"
 tags = ["Modeling", "Import-Export"]
 
 [permissions]
-files = "Export Minecraft Bedrock structures and behavior packs to disk"
-network = "Optional: fetch official Bedrock textures for custom block IDs"
+files = "Import/export Bedrock maps, structures, and behavior packs"
+network = "Fetch official Bedrock textures and download Realms maps"
