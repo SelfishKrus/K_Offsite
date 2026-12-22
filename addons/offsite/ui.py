@@ -1,4 +1,4 @@
-"""Blender Properties and View3D Sidebar ('Offsite') UI panels."""
+"""Image-led Blender UI panels using official Minecraft icons and native Shift+A Add menu integration."""
 
 from __future__ import annotations
 
@@ -14,16 +14,10 @@ from bpy.props import (
     StringProperty,
 )
 
-from .catalog import (
-    CATEGORIES,
-    FACING_ITEMS,
-    HALF_ITEMS,
-    PILLAR_AXIS_ITEMS,
-    SHAPE_ITEMS,
-    STATE_SCHEMA_ITEMS,
-)
+from .catalog import CATEGORIES, SHAPE_ITEMS, STATE_SCHEMA_ITEMS
+from .icons import get_icon_id
 from .mcpack import ANIMATION_MODES, sanitize_slug
-from .scene_grid import GRID_OBJECT_NAME, get_all_block_defs
+from .scene_grid import count_offsite_blocks, get_all_block_defs, get_block_def, is_offsite_block_object
 
 _ANCHOR_ITEMS = [
     ("ORIGIN", "Blender Origin (0,0,0) -> Target", "Blender (0,0,0) lands at exact Minecraft Target (X,Y,Z)"),
@@ -31,9 +25,61 @@ _ANCHOR_ITEMS = [
 ]
 
 _EMPTY_SPACE_ITEMS = [
-    ("KEEP_TERRAIN", "Preserve Terrain (Structure Void)", "Leave empty cells untouched (-1 structure void)"),
-    ("CARVE_AIR", "Carve Interior (Fill Air)", "Overwrite empty bounding-box cells with minecraft:air"),
+    ("KEEP_TERRAIN", "Preserve Terrain (Void)", "Leave empty cells untouched (-1 structure void)"),
+    ("CARVE_AIR", "Carve Interior (Air)", "Overwrite empty bounding-box cells with minecraft:air"),
 ]
+
+_CLICK_ACTION_ITEMS = [
+    ("ADD", "Add", "Clicking a block icon adds it at the 3D Cursor (native Shift+A workflow)", "ADD", 0),
+    ("REPLACE", "Swap", "Clicking a block icon swaps all selected Offsite blocks to that type", "UV_SYNC_SELECT", 1),
+]
+
+# Module-level cache prevents Blender C-RNA dangling string pointers on dynamic EnumProperty callbacks
+_PALETTE_ENUM_CACHE: list[tuple[str, str, str, int, int]] = []
+
+
+def _get_active_block_enum_items(self, context: bpy.types.Context | None):
+    global _PALETTE_ENUM_CACHE
+    scene = context.scene if context is not None else bpy.context.scene
+    all_defs = get_all_block_defs(scene)
+    items: list[tuple[str, str, str, int, int]] = []
+    for idx, bdef in enumerate(all_defs):
+        items.append(
+            (
+                bdef.block_id,
+                bdef.label,
+                f"{bdef.label} ({bdef.block_id})",
+                get_icon_id(bdef.block_id),
+                idx,
+            )
+        )
+    _PALETTE_ENUM_CACHE = items
+    return _PALETTE_ENUM_CACHE
+
+
+def _on_active_block_enum_update(self, context: bpy.types.Context) -> None:
+    if self.active_block_enum and self.active_block_id != self.active_block_enum:
+        self.active_block_id = self.active_block_enum
+
+
+def _on_active_block_id_update(self, context: bpy.types.Context) -> None:
+    try:
+        if self.active_block_id and self.active_block_enum != self.active_block_id:
+            self.active_block_enum = self.active_block_id
+    except TypeError:
+        pass
+
+
+class OffsiteObjectProps(bpy.types.PropertyGroup):
+    """Per-object metadata copied automatically by Blender on Shift+D, Alt+D, and Copy/Paste."""
+
+    is_offsite_block: BoolProperty(name="Is Offsite Block", default=False)
+    block_id: StringProperty(name="Bedrock Block ID", default="")
+    waterlogged: BoolProperty(
+        name="Waterlogged",
+        description="Place water in Layer 1 of this block inside Minecraft Bedrock",
+        default=False,
+    )
 
 
 class OffsiteCustomBlockItem(bpy.types.PropertyGroup):
@@ -52,16 +98,23 @@ class OffsiteCustomBlockItem(bpy.types.PropertyGroup):
 
 
 class OffsiteSceneSettings(bpy.types.PropertyGroup):
-    # Palette & active placement state
+    # Image-led palette state
     category_filter: EnumProperty(name="Category", items=CATEGORIES, default="ALL")
     search_filter: StringProperty(name="Search", default="")
-    active_block_id: StringProperty(name="Active Block", default="minecraft:stone_bricks")
-    active_facing: EnumProperty(name="Facing", items=FACING_ITEMS, default="0")
-    active_vertical_half: EnumProperty(name="Half / Flip", items=HALF_ITEMS, default="0")
-    active_pillar_axis: EnumProperty(name="Pillar Axis", items=PILLAR_AXIS_ITEMS, default="0")
-    active_waterlogged: BoolProperty(name="Waterlogged", default=False)
+    click_action: EnumProperty(name="Icon Click Mode", items=_CLICK_ACTION_ITEMS, default="ADD")
+    active_block_id: StringProperty(
+        name="Active Block ID",
+        default="minecraft:stone_bricks",
+        update=_on_active_block_id_update,
+    )
+    active_block_enum: EnumProperty(
+        name="Active Block",
+        description="Official Minecraft Bedrock block gallery",
+        items=_get_active_block_enum_items,
+        update=_on_active_block_enum_update,
+    )
 
-    # Custom block creator inputs
+    # Custom block creator
     custom_blocks: CollectionProperty(type=OffsiteCustomBlockItem)
     custom_block_id: StringProperty(name="Block ID", default="minecraft:amethyst_block")
     custom_block_label: StringProperty(name="Label", default="")
@@ -76,9 +129,9 @@ class OffsiteSceneSettings(bpy.types.PropertyGroup):
         default=(0.55, 0.36, 0.78),
     )
 
-    # Box fill & mesh voxelize tools
-    box_min: IntVectorProperty(name="Box Min", size=3, default=(0, 0, 0))
-    box_max: IntVectorProperty(name="Box Max", size=3, default=(4, 4, 0))
+    # Box fill & mesh voxelizer
+    box_min: IntVectorProperty(name="Min", size=3, default=(0, 0, 0))
+    box_max: IntVectorProperty(name="Max", size=3, default=(4, 4, 0))
     voxelize_fill_interior: BoolProperty(
         name="Fill Interior",
         description="Fill interior voxels inside closed meshes (unchecked = hollow shell)",
@@ -102,13 +155,13 @@ class OffsiteSceneSettings(bpy.types.PropertyGroup):
     animation_mode: EnumProperty(name="Animation", items=ANIMATION_MODES, default="none")
     animation_seconds: FloatProperty(name="Duration (s)", min=0.0, max=60.0, default=1.0)
     validate_overworld_height: BoolProperty(
-        name="Validate Overworld Y (-64..319)",
-        description="Reject exports whose target coordinates fall outside Overworld build height",
+        name="Overworld Y Guard (-64..319)",
+        description="Reject exports outside Overworld build height",
         default=True,
     )
     deterministic_uuid: BoolProperty(
         name="Stable Pack UUID",
-        description="Derive deterministic UUIDs from the slug so version bumps upgrade the Realm pack cleanly",
+        description="Derive deterministic UUIDs from slug so version bumps upgrade the Realm pack cleanly",
         default=True,
     )
     also_export_unpacked: BoolProperty(
@@ -123,8 +176,8 @@ class OffsiteSceneSettings(bpy.types.PropertyGroup):
     last_export_summary: StringProperty(name="Export Summary", default="")
 
 
-class VIEW3D_PT_offsite_main(bpy.types.Panel):
-    bl_label = "Offsite — Bedrock Builder"
+class VIEW3D_PT_offsite_palette(bpy.types.Panel):
+    bl_label = "Offsite — Block Palette"
     bl_idname = "VIEW3D_PT_offsite_main"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
@@ -133,45 +186,61 @@ class VIEW3D_PT_offsite_main(bpy.types.Panel):
     def draw(self, context: bpy.types.Context) -> None:
         layout = self.layout
         scene = context.scene
-        grid_obj = bpy.data.objects.get(GRID_OBJECT_NAME)
-        block_count = len(grid_obj.data.vertices) if (grid_obj and grid_obj.type == "MESH") else 0
-
-        box = layout.box()
-        row = box.row()
-        row.label(text=f"Placed Blocks: {block_count}", icon="MESH_CUBE")
-        row.operator("offsite.init_session", text="Init", icon="FILE_REFRESH")
-
-        col = layout.column(align=True)
-        col.scale_y = 1.25
-        col.operator("offsite.modal_builder", text="Interactive Place / Break Tool", icon="BRUSH_DATA")
-
-        row2 = layout.row(align=True)
-        row2.operator("offsite.load_sample_pavilion", text="Starter Pavilion", icon="HOME")
-        row2.operator("offsite.clear_build", text="Clear", icon="TRASH")
-
-
-class VIEW3D_PT_offsite_palette(bpy.types.Panel):
-    bl_label = "Block Palette & Orientation"
-    bl_idname = "VIEW3D_PT_offsite_palette"
-    bl_space_type = "VIEW_3D"
-    bl_region_type = "UI"
-    bl_category = "Offsite"
-
-    def draw(self, context: bpy.types.Context) -> None:
-        layout = self.layout
-        scene = context.scene
         settings = scene.offsite
+        bdef = get_block_def(scene, settings.active_block_id)
+        block_count = count_offsite_blocks(scene)
 
-        layout.label(text=f"Active: {settings.active_block_id}", icon="SNAP_VOLUME")
-        orient_box = layout.box()
-        orient_box.prop(settings, "active_facing")
-        orient_box.prop(settings, "active_vertical_half")
-        orient_box.prop(settings, "active_pillar_axis")
-        orient_box.prop(settings, "active_waterlogged")
+        # Hero visual active block icon preview + native quick actions
+        hero = layout.box()
+        split = hero.split(factor=0.42, align=True)
+        left = split.column(align=True)
+        left.template_icon_view(
+            settings,
+            "active_block_enum",
+            show_labels=False,
+            scale=4.5,
+            scale_popup=5.0,
+        )
 
-        layout.prop(settings, "category_filter", text="")
+        right = split.column(align=True)
+        right.label(text=bdef.label)
+        right.label(text=f"{block_count} blocks", icon="MESH_CUBE")
+
+        act_row = right.row(align=True)
+        act_row.scale_y = 1.2
+        op_add = act_row.operator("offsite.palette_click", text="", icon="ADD")
+        op_add.block_id = settings.active_block_id
+        op_add.force_add = True
+        op_add.force_replace = False
+
+        act_row.operator("offsite.replace_selected", text="", icon="UV_SYNC_SELECT")
+        act_row.operator("offsite.snap_selected", text="", icon="SNAP_GRID")
+
+        snap_on = bool(scene.tool_settings.use_snap)
+        snap_row = right.row(align=True)
+        snap_row.operator(
+            "offsite.toggle_grid_snap",
+            text="1m / 90°",
+            icon="SNAP_ON" if snap_on else "SNAP_OFF",
+            depress=snap_on,
+        )
+        snap_row.operator("offsite.init_session", text="", icon="FILE_REFRESH")
+
+        # Selected object waterlogged toggle when inspecting an Offsite block
+        active_obj = context.active_object
+        if is_offsite_block_object(active_obj):
+            hero.prop(active_obj.offsite_block, "waterlogged", icon="MOD_FLUIDSIM")
+
+        # Click mode & icon-only category bar
+        mode_row = layout.row(align=True)
+        mode_row.prop(settings, "click_action", expand=True)
+
+        cat_row = layout.row(align=True)
+        cat_row.prop(settings, "category_filter", expand=True, icon_only=True)
+
         layout.prop(settings, "search_filter", text="", icon="VIEWZOOM")
 
+        # Image-led Creative Inventory Icon Grid (no text labels on block tiles)
         query = settings.search_filter.strip().lower()
         cat = settings.category_filter
         all_defs = get_all_block_defs(scene)
@@ -182,31 +251,32 @@ class VIEW3D_PT_offsite_palette(bpy.types.Panel):
             and (not query or query in b.label.lower() or query in b.block_id.lower())
         ]
 
-        grid = layout.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
-        for bdef in filtered[:40]:
-            is_selected = bdef.block_id == settings.active_block_id
-            op = grid.operator(
-                "offsite.select_block",
-                text=bdef.label,
-                depress=is_selected,
+        grid_box = layout.box()
+        grid = grid_box.grid_flow(row_major=True, columns=5, even_columns=True, align=True)
+        for item in filtered:
+            cell = grid.column(align=True)
+            cell.scale_x = 1.45
+            cell.scale_y = 1.45
+            icon_id = get_icon_id(item.block_id)
+            is_sel = item.block_id == settings.active_block_id
+            op = cell.operator(
+                "offsite.palette_click",
+                text="",
+                icon_value=icon_id,
+                depress=is_sel,
             )
-            op.block_id = bdef.block_id
+            op.block_id = item.block_id
+            op.force_add = False
+            op.force_replace = False
 
-        if len(filtered) > 40:
-            layout.label(text=f"Showing 40 of {len(filtered)} matches — refine search.")
-
-        custom_box = layout.box()
-        custom_box.label(text="Add Custom Bedrock Block", icon="ADD")
-        custom_box.prop(settings, "custom_block_id", text="ID")
-        custom_box.prop(settings, "custom_block_label", text="Label")
-        custom_box.prop(settings, "custom_block_shape", text="Shape")
-        custom_box.prop(settings, "custom_block_schema", text="States")
-        custom_box.prop(settings, "custom_block_color", text="Color")
-        custom_box.operator("offsite.add_custom_block", text="Add to Palette", icon="PLUS")
+        # Compact native Blender workflow hint + quick starter/clear icons
+        foot = layout.row(align=True)
+        foot.operator("offsite.load_sample_pavilion", text="Pavilion", icon="HOME")
+        foot.operator("offsite.clear_build", text="", icon="TRASH")
 
 
 class VIEW3D_PT_offsite_tools(bpy.types.Panel):
-    bl_label = "Construction Tools"
+    bl_label = "Tools & Custom Blocks"
     bl_idname = "VIEW3D_PT_offsite_tools"
     bl_space_type = "VIEW_3D"
     bl_region_type = "UI"
@@ -217,16 +287,8 @@ class VIEW3D_PT_offsite_tools(bpy.types.Panel):
         layout = self.layout
         settings = context.scene.offsite
 
-        row = layout.row(align=True)
-        op_place = row.operator("offsite.place_block", text="Place at Cursor", icon="ADD")
-        op_place.remove = False
-        op_place.use_explicit_coord = False
-        op_rem = row.operator("offsite.place_block", text="Remove at Cursor", icon="REMOVE")
-        op_rem.remove = True
-        op_rem.use_explicit_coord = False
-
         box_panel = layout.box()
-        box_panel.label(text="Box Fill (Blender Grid Coords)", icon="CUBE")
+        box_panel.label(text="Box Fill (Grid Coords)", icon="CUBE")
         box_panel.prop(settings, "box_min")
         box_panel.prop(settings, "box_max")
         brow = box_panel.row(align=True)
@@ -234,7 +296,7 @@ class VIEW3D_PT_offsite_tools(bpy.types.Panel):
         op_s.mode = "SOLID"
         op_h = brow.operator("offsite.fill_box", text="Hollow")
         op_h.mode = "HOLLOW"
-        op_c = brow.operator("offsite.fill_box", text="Clear")
+        op_c = brow.operator("offsite.fill_box", text="Clear", icon="X")
         op_c.mode = "CLEAR"
 
         vox_panel = layout.box()
@@ -242,6 +304,15 @@ class VIEW3D_PT_offsite_tools(bpy.types.Panel):
         vox_panel.prop(settings, "voxelize_fill_interior")
         vox_panel.prop(settings, "voxelize_match_color")
         vox_panel.operator("offsite.voxelize_mesh", text="Voxelize Selected Mesh", icon="MESH_GRID")
+
+        custom_box = layout.box()
+        custom_box.label(text="Add Custom Bedrock Block", icon="ADD")
+        custom_box.prop(settings, "custom_block_id", text="ID")
+        custom_box.prop(settings, "custom_block_label", text="Label")
+        custom_box.prop(settings, "custom_block_shape", text="Shape")
+        custom_box.prop(settings, "custom_block_schema", text="States")
+        custom_box.prop(settings, "custom_block_color", text="Color")
+        custom_box.operator("offsite.add_custom_block", text="Add to Palette", icon="PLUS")
 
 
 class VIEW3D_PT_offsite_export(bpy.types.Panel):
@@ -265,12 +336,12 @@ class VIEW3D_PT_offsite_export(bpy.types.Panel):
         crow.prop(settings, "target_x", text="X")
         crow.prop(settings, "target_y", text="Y")
         crow.prop(settings, "target_z", text="Z")
-        coord_box.prop(settings, "anchor_mode")
+        coord_box.prop(settings, "anchor_mode", text="")
         coord_box.prop(settings, "validate_overworld_height")
 
         opt_box = layout.box()
-        opt_box.prop(settings, "empty_space_mode")
-        opt_box.prop(settings, "animation_mode")
+        opt_box.prop(settings, "empty_space_mode", text="")
+        opt_box.prop(settings, "animation_mode", text="")
         if settings.animation_mode != "none":
             opt_box.prop(settings, "animation_seconds")
         opt_box.prop(settings, "deterministic_uuid")
@@ -283,19 +354,73 @@ class VIEW3D_PT_offsite_export(bpy.types.Panel):
         slug = sanitize_slug(settings.build_slug or settings.pack_name, fallback="build")
         deploy_cmd = settings.last_deploy_command or f"/function offsite/{slug}/deploy"
         cmd_box = layout.box()
-        cmd_box.label(text="In-Game Realm Command:", icon="CONSOLE")
-        cmd_box.label(text=deploy_cmd)
-        op_copy = cmd_box.operator("offsite.copy_command", text="Copy Command", icon="COPYDOWN")
+        cmd_row = cmd_box.row(align=True)
+        cmd_row.label(text=deploy_cmd, icon="CONSOLE")
+        op_copy = cmd_row.operator("offsite.copy_command", text="", icon="COPYDOWN")
         op_copy.command = deploy_cmd
         if settings.last_export_summary:
             cmd_box.label(text=settings.last_export_summary, icon="CHECKMARK")
 
 
+def _make_category_menu_cls(cat_id: str, cat_label: str):
+    def draw(self, context: bpy.types.Context) -> None:
+        layout = self.layout
+        for bdef in get_all_block_defs(context.scene):
+            if bdef.category != cat_id:
+                continue
+            op = layout.operator(
+                "offsite.palette_click",
+                text=bdef.label,
+                icon_value=get_icon_id(bdef.block_id),
+            )
+            op.block_id = bdef.block_id
+            op.force_add = True
+            op.force_replace = False
+
+    return type(
+        f"VIEW3D_MT_offsite_add_{cat_id.lower()}",
+        (bpy.types.Menu,),
+        {
+            "bl_idname": f"VIEW3D_MT_offsite_add_{cat_id.lower()}",
+            "bl_label": cat_label,
+            "draw": draw,
+        },
+    )
+
+
+_CATEGORY_MENUS = tuple(
+    _make_category_menu_cls(cid, clabel) for cid, clabel, _desc, _icon, _idx in CATEGORIES if cid != "ALL"
+)
+
+
+class VIEW3D_MT_offsite_add(bpy.types.Menu):
+    bl_idname = "VIEW3D_MT_offsite_add"
+    bl_label = "Offsite Bedrock Block"
+
+    def draw(self, context: bpy.types.Context) -> None:
+        layout = self.layout
+        for cid, clabel, _desc, bicon, _idx in CATEGORIES:
+            if cid == "ALL":
+                continue
+            layout.menu(f"VIEW3D_MT_offsite_add_{cid.lower()}", text=clabel, icon=bicon)
+
+
+def draw_shift_a_menu(self, context: bpy.types.Context) -> None:
+    self.layout.separator()
+    self.layout.menu(
+        VIEW3D_MT_offsite_add.bl_idname,
+        text="Offsite Bedrock Block",
+        icon_value=get_icon_id("minecraft:grass_block"),
+    )
+
+
 CLASSES = (
+    OffsiteObjectProps,
     OffsiteCustomBlockItem,
     OffsiteSceneSettings,
-    VIEW3D_PT_offsite_main,
     VIEW3D_PT_offsite_palette,
     VIEW3D_PT_offsite_tools,
     VIEW3D_PT_offsite_export,
+    *_CATEGORY_MENUS,
+    VIEW3D_MT_offsite_add,
 )

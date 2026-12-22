@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "offsite"
-version = "0.1.0"
+version = "0.2.0"
 name = "Offsite"
 tagline = "Build with Bedrock blocks and export Realm behavior packs"
 maintainer = "SelfishKrus"
@@ -18,3 +18,4 @@ tags = ["Modeling", "Import-Export"]
 
 [permissions]
 files = "Export Minecraft Bedrock structures and behavior packs to disk"
+network = "Optional: fetch official Bedrock textures for custom block IDs"

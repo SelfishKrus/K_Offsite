@@ -7,23 +7,33 @@ def register() -> None:
     import bpy
     from bpy.props import PointerProperty
 
-    from . import operators, ui
+    from . import icons, operators, ui
 
+    icons.ensure_previews()
     for cls in ui.CLASSES:
         bpy.utils.register_class(cls)
+    bpy.types.Object.offsite_block = PointerProperty(type=ui.OffsiteObjectProps)
     bpy.types.Scene.offsite = PointerProperty(type=ui.OffsiteSceneSettings)
     for cls in operators.CLASSES:
         bpy.utils.register_class(cls)
+    bpy.types.VIEW3D_MT_add.append(ui.draw_shift_a_menu)
 
 
 def unregister() -> None:
     import bpy
 
-    from . import operators, ui
+    from . import icons, operators, ui
 
+    try:
+        bpy.types.VIEW3D_MT_add.remove(ui.draw_shift_a_menu)
+    except ValueError:
+        pass
     for cls in reversed(operators.CLASSES):
         bpy.utils.unregister_class(cls)
     if hasattr(bpy.types.Scene, "offsite"):
         del bpy.types.Scene.offsite
+    if hasattr(bpy.types.Object, "offsite_block"):
+        del bpy.types.Object.offsite_block
     for cls in reversed(ui.CLASSES):
         bpy.utils.unregister_class(cls)
+    icons.clear_icons()

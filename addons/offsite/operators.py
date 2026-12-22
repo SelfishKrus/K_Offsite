@@ -1,4 +1,4 @@
-"""Blender operators for interactive voxel building, mesh voxelization, presets, and Realm .mcpack export."""
+"""Native Blender operators for icon-led block spawning, swapping, voxelizing, presets, and Realm .mcpack export."""
 
 from __future__ import annotations
 
@@ -6,13 +6,14 @@ import math
 from pathlib import Path
 
 import bpy
-from bpy.props import BoolProperty, IntProperty, IntVectorProperty, StringProperty
+from bpy.props import BoolProperty, IntVectorProperty, StringProperty
 from bpy_extras.io_utils import ExportHelper
-from bpy_extras.view3d_utils import region_2d_to_origin_3d, region_2d_to_vector_3d
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 
-from .catalog import CATALOG, nearest_catalog_block
+from .asset_sync import ensure_custom_block_assets
+from .catalog import CATALOG, BlockDef, FaceTextures, compute_instance_euler, nearest_catalog_block
+from .icons import reload_icons
 from .mcpack import (
     build_behavior_pack_files,
     export_mcpack_archive,
@@ -21,63 +22,145 @@ from .mcpack import (
 )
 from .mcstructure import compile_tiled_structures
 from .scene_grid import (
-    CURSOR_OBJECT_NAME,
-    GRID_OBJECT_NAME,
-    VoxelRecord,
+    BUILD_COLLECTION,
     collect_placed_voxels,
-    ensure_cursor,
-    ensure_prototypes,
-    ensure_voxel_grid,
+    configure_native_blender_environment,
+    ensure_block_mesh,
+    ensure_build_collection,
     get_all_block_defs,
-    raycast_voxel_scene,
-    read_voxel_dict,
-    resolve_block_index,
-    write_voxel_dict,
+    is_offsite_block_object,
+    replace_block_object_type,
+    spawn_block_object,
 )
 
-_FACING_LABELS = ("North (+Y / -Z)", "East (+X)", "South (-Y / +Z)", "West (-X)")
-_HALF_LABELS = ("Bottom", "Top")
-_AXIS_LABELS = ("Y (Vertical)", "X (East-West)", "Z (North-South)")
+
+def _snapped_cursor_grid(scene: bpy.types.Scene) -> tuple[int, int, int]:
+    cur = scene.cursor.location
+    return (round(cur.x), round(cur.y), round(cur.z))
 
 
 class OFFSITE_OT_init_session(bpy.types.Operator):
     bl_idname = "offsite.init_session"
     bl_label = "Initialize Offsite Session"
-    bl_description = "Set up Offsite collections, block prototypes, voxel grid, and North/Origin compass"
+    bl_description = "Set up Offsite_Build collection, origin compass, 1m/90° native grid snap, and textured Solid display"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context: bpy.types.Context):
-        ensure_voxel_grid(context.scene)
-        # Configure viewport grid scale to 1.0m = 1 Minecraft block when a 3D view is open
+        configure_native_blender_environment(context, enable_snap=True)
+        self.report({"INFO"}, "Offsite ready: 1m absolute grid snap, 90° rotate snap, and Solid Texture shading enabled.")
+        return {"FINISHED"}
+
+
+class OFFSITE_OT_toggle_grid_snap(bpy.types.Operator):
+    bl_idname = "offsite.toggle_grid_snap"
+    bl_label = "Toggle 1m / 90° Snap"
+    bl_description = "Toggle Blender's native 1.0m absolute grid snap and 90° rotation snap"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context):
+        currently_on = bool(context.scene.tool_settings.use_snap)
+        configure_native_blender_environment(context, enable_snap=not currently_on)
+        state = "ON (1m / 90°)" if not currently_on else "OFF"
+        self.report({"INFO"}, f"Native Blender block snap: {state}")
+        return {"FINISHED"}
+
+
+class OFFSITE_OT_palette_click(bpy.types.Operator):
+    bl_idname = "offsite.palette_click"
+    bl_label = "Use Bedrock Block"
+    bl_description = (
+        "Click to add this official-textured block at the 3D Cursor (native Shift+A workflow), "
+        "or Alt/Shift+Click (or Replace mode) to swap selected Offsite blocks"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    block_id: StringProperty(name="Block ID")
+    force_replace: BoolProperty(name="Force Replace", default=False)
+    force_add: BoolProperty(name="Force Add", default=False)
+
+    def invoke(self, context: bpy.types.Context, event: bpy.types.Event):
+        self._modifier_replace = bool(event.alt or event.shift)
+        return self.execute(context)
+
+    def execute(self, context: bpy.types.Context):
+        scene = context.scene
+        settings = scene.offsite
+        bid = self.block_id.strip() or settings.active_block_id
+        settings.active_block_id = bid
+
+        # Keep native Solid Texture display active without forcing snap off/on if already set
         if context.screen is not None:
             for area in context.screen.areas:
                 if area.type == "VIEW_3D":
                     for space in area.spaces:
-                        if space.type == "VIEW_3D":
-                            space.overlay.grid_scale = 1.0
-                            if space.shading.type == "SOLID":
-                                space.shading.color_type = "MATERIAL"
-        self.report({"INFO"}, "Offsite session initialized (1m = 1 Bedrock block; +Y = North).")
+                        if space.type == "VIEW_3D" and space.shading.type == "SOLID":
+                            space.shading.color_type = "TEXTURE"
+
+        selected_blocks = [o for o in context.selected_objects if is_offsite_block_object(o)]
+        do_replace = (
+            self.force_replace
+            or (not self.force_add and (getattr(self, "_modifier_replace", False) or settings.click_action == "REPLACE"))
+        )
+
+        if do_replace and selected_blocks:
+            for obj in selected_blocks:
+                replace_block_object_type(scene, obj, bid)
+            self.report({"INFO"}, f"Swapped {len(selected_blocks)} block(s) to {bid}.")
+            return {"FINISHED"}
+
+        # Native Blender Shift+A convention: spawn at 1m-snapped 3D cursor & make active/selected for G/R/Shift+D
+        loc = _snapped_cursor_grid(scene)
+        spawn_block_object(context, bid, location=loc, select=True)
+        self.report({"INFO"}, f"Added {bid} at {loc}. Use native G / R / Shift+D / Alt+D.")
         return {"FINISHED"}
 
 
-class OFFSITE_OT_select_block(bpy.types.Operator):
-    bl_idname = "offsite.select_block"
-    bl_label = "Select Block"
-    bl_description = "Select this Minecraft Bedrock block as the active placement block"
-    bl_options = {"INTERNAL"}
-
-    block_id: StringProperty(name="Block ID")
+class OFFSITE_OT_replace_selected(bpy.types.Operator):
+    bl_idname = "offsite.replace_selected"
+    bl_label = "Replace Selected Blocks"
+    bl_description = "Swap all selected Offsite block objects to the active block type while preserving transforms"
+    bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context: bpy.types.Context):
-        context.scene.offsite.active_block_id = self.block_id
+        scene = context.scene
+        bid = scene.offsite.active_block_id
+        selected = [o for o in context.selected_objects if is_offsite_block_object(o)]
+        if not selected:
+            self.report({"WARNING"}, "Select one or more Offsite block objects first.")
+            return {"CANCELLED"}
+        for obj in selected:
+            replace_block_object_type(scene, obj, bid)
+        self.report({"INFO"}, f"Replaced {len(selected)} selected block(s) with {bid}.")
+        return {"FINISHED"}
+
+
+class OFFSITE_OT_snap_selected(bpy.types.Operator):
+    bl_idname = "offsite.snap_selected"
+    bl_label = "Snap Selection to 1m / 90°"
+    bl_description = "Align selected Offsite blocks cleanly to exact 1m integer positions and 90° rotation increments"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context):
+        selected = [o for o in context.selected_objects if is_offsite_block_object(o)]
+        if not selected:
+            self.report({"WARNING"}, "Select one or more Offsite block objects first.")
+            return {"CANCELLED"}
+        half_pi = math.pi * 0.5
+        for obj in selected:
+            obj.location = (round(obj.location.x), round(obj.location.y), round(obj.location.z))
+            obj.rotation_euler = (
+                round(obj.rotation_euler.x / half_pi) * half_pi,
+                round(obj.rotation_euler.y / half_pi) * half_pi,
+                round(obj.rotation_euler.z / half_pi) * half_pi,
+            )
+        self.report({"INFO"}, f"Snapped {len(selected)} block(s) to exact 1m grid and 90° angles.")
         return {"FINISHED"}
 
 
 class OFFSITE_OT_add_custom_block(bpy.types.Operator):
     bl_idname = "offsite.add_custom_block"
     bl_label = "Add Custom Bedrock Block"
-    bl_description = "Register any custom Bedrock namespaced block ID into the scene palette"
+    bl_description = "Register any custom Bedrock namespaced block ID and fetch its official texture & icon"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context: bpy.types.Context):
@@ -89,7 +172,6 @@ class OFFSITE_OT_add_custom_block(bpy.types.Operator):
         if ":" not in raw_id:
             raw_id = f"minecraft:{raw_id}"
 
-        # Check duplicates
         existing_ids = {b.block_id for b in get_all_block_defs(context.scene)}
         if raw_id in existing_ids:
             settings.active_block_id = raw_id
@@ -103,59 +185,28 @@ class OFFSITE_OT_add_custom_block(bpy.types.Operator):
         item.state_schema = settings.custom_block_schema
         item.color = settings.custom_block_color
 
-        ensure_prototypes(context.scene)
-        ensure_voxel_grid(context.scene)
-        settings.active_block_id = raw_id
-        self.report({"INFO"}, f"Added custom block '{raw_id}' to palette.")
-        return {"FINISHED"}
-
-
-class OFFSITE_OT_place_block(bpy.types.Operator):
-    bl_idname = "offsite.place_block"
-    bl_label = "Place / Remove Block"
-    bl_description = "Place or remove one block at the 3D cursor (or explicit integer grid coordinate)"
-    bl_options = {"REGISTER", "UNDO"}
-
-    use_explicit_coord: BoolProperty(name="Use Explicit Coord", default=False)
-    coord: IntVectorProperty(name="Grid Coord", size=3, default=(0, 0, 0))
-    remove: BoolProperty(name="Remove Block", default=False)
-
-    def execute(self, context: bpy.types.Context):
-        scene = context.scene
-        settings = scene.offsite
-        ensure_voxel_grid(scene)
-
-        if self.use_explicit_coord:
-            cell = (int(self.coord[0]), int(self.coord[1]), int(self.coord[2]))
-        else:
-            cur = scene.cursor.location
-            cell = (math.floor(cur.x), math.floor(cur.y), math.floor(cur.z))
-
-        voxel_map = read_voxel_dict(scene)
-        if self.remove:
-            removed = voxel_map.pop(cell, None)
-            write_voxel_dict(scene, voxel_map)
-            msg = f"Removed block at {cell}." if removed else f"No block at {cell}."
-            self.report({"INFO"}, msg)
-            return {"FINISHED"}
-
-        proto_idx = resolve_block_index(scene, settings.active_block_id)
-        voxel_map[cell] = VoxelRecord(
-            proto_idx=proto_idx,
-            facing=int(settings.active_facing),
-            vertical_half=int(settings.active_vertical_half),
-            pillar_axis=int(settings.active_pillar_axis),
-            waterlogged=bool(settings.active_waterlogged),
+        rgba = (float(item.color[0]), float(item.color[1]), float(item.color[2]), 1.0)
+        bdef = BlockDef(
+            block_id=raw_id,
+            label=item.label,
+            category="CUSTOM",
+            shape=item.shape,
+            state_schema=item.state_schema,
+            color=rgba,
+            textures=FaceTextures.uniform(sanitize_slug(raw_id)),
         )
-        write_voxel_dict(scene, voxel_map)
-        self.report({"INFO"}, f"Placed {settings.active_block_id} at {cell}.")
+        ensure_custom_block_assets(bdef, allow_network=True)
+        reload_icons()
+        ensure_block_mesh(context.scene, raw_id, rebuild=True)
+        settings.active_block_id = raw_id
+        self.report({"INFO"}, f"Added custom block '{raw_id}' with texture & icon.")
         return {"FINISHED"}
 
 
 class OFFSITE_OT_fill_box(bpy.types.Operator):
     bl_idname = "offsite.fill_box"
     bl_label = "Fill / Hollow Box"
-    bl_description = "Fill, hollow, or clear a 3D box in Blender grid coordinates"
+    bl_description = "Spawn native Offsite block objects filling or hollowing a 3D box (or remove blocks inside it)"
     bl_options = {"REGISTER", "UNDO"}
 
     mode: StringProperty(name="Mode", default="SOLID")  # SOLID, HOLLOW, CLEAR
@@ -163,66 +214,75 @@ class OFFSITE_OT_fill_box(bpy.types.Operator):
     def execute(self, context: bpy.types.Context):
         scene = context.scene
         settings = scene.offsite
-        ensure_voxel_grid(scene)
+        build_col = ensure_build_collection(scene)
 
         x0, x1 = sorted((int(settings.box_min[0]), int(settings.box_max[0])))
         y0, y1 = sorted((int(settings.box_min[1]), int(settings.box_max[1])))
         z0, z1 = sorted((int(settings.box_min[2]), int(settings.box_max[2])))
 
         volume = (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1)
-        if volume > 250000:
-            self.report({"ERROR"}, f"Box volume ({volume} blocks) exceeds 250,000-block safety limit.")
+        if volume > 10000:
+            self.report(
+                {"ERROR"},
+                f"Box volume ({volume} blocks) exceeds 10,000-object limit. Use native Array modifiers for huge walls.",
+            )
             return {"CANCELLED"}
 
-        voxel_map = read_voxel_dict(scene)
-        proto_idx = resolve_block_index(scene, settings.active_block_id)
-        facing = int(settings.active_facing)
-        half = int(settings.active_vertical_half)
-        axis = int(settings.active_pillar_axis)
-        wl = bool(settings.active_waterlogged)
+        # Index existing blocks by integer grid cell so we replace cleanly without duplicates
+        existing_map: dict[tuple[int, int, int], bpy.types.Object] = {}
+        for obj in list(scene.objects):
+            if is_offsite_block_object(obj):
+                key = (round(obj.location.x), round(obj.location.y), round(obj.location.z))
+                existing_map[key] = obj
 
+        bid = settings.active_block_id
         changed = 0
         for bx in range(x0, x1 + 1):
             for by in range(y0, y1 + 1):
                 for bz in range(z0, z1 + 1):
                     if self.mode == "HOLLOW":
-                        is_shell = bx in (x0, x1) or by in (y0, y1) or bz in (z0, z1)
-                        if not is_shell:
+                        if not (bx in (x0, x1) or by in (y0, y1) or bz in (z0, z1)):
                             continue
+                    old = existing_map.get((bx, by, bz))
                     if self.mode == "CLEAR":
-                        if (bx, by, bz) in voxel_map:
-                            del voxel_map[(bx, by, bz)]
+                        if old is not None:
+                            bpy.data.objects.remove(old, do_unlink=True)
                             changed += 1
                     else:
-                        voxel_map[(bx, by, bz)] = VoxelRecord(
-                            proto_idx=proto_idx,
-                            facing=facing,
-                            vertical_half=half,
-                            pillar_axis=axis,
-                            waterlogged=wl,
-                        )
+                        if old is not None:
+                            replace_block_object_type(scene, old, bid)
+                        else:
+                            spawn_block_object(
+                                context,
+                                bid,
+                                location=(bx, by, bz),
+                                collection=build_col,
+                                select=False,
+                            )
                         changed += 1
 
-        write_voxel_dict(scene, voxel_map)
-        self.report({"INFO"}, f"Box {self.mode.lower()}: updated {changed} voxel(s).")
+        self.report({"INFO"}, f"Box {self.mode.lower()}: updated {changed} block object(s).")
         return {"FINISHED"}
 
 
 class OFFSITE_OT_voxelize_mesh(bpy.types.Operator):
     bl_idname = "offsite.voxelize_mesh"
     bl_label = "Voxelize Selected Mesh"
-    bl_description = "Convert the active selected Blender mesh object into Minecraft Bedrock blocks"
+    bl_description = "Convert the active standard Blender mesh into selectable textured Bedrock block objects"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context: bpy.types.Context):
         scene = context.scene
         settings = scene.offsite
         source_obj = context.active_object
-        if source_obj is None or source_obj.type != "MESH" or source_obj.name == GRID_OBJECT_NAME:
+        if source_obj is None or source_obj.type != "MESH" or is_offsite_block_object(source_obj):
             self.report({"ERROR"}, "Select a standard Blender Mesh object to voxelize.")
             return {"CANCELLED"}
 
-        ensure_voxel_grid(scene)
+        build_col = ensure_build_collection(scene)
+        vox_col = bpy.data.collections.new(f"Offsite_Vox_{source_obj.name}")
+        build_col.children.link(vox_col)
+
         depsgraph = context.evaluated_depsgraph_get()
         eval_obj = source_obj.evaluated_get(depsgraph)
         world_mat = eval_obj.matrix_world.copy()
@@ -237,52 +297,46 @@ class OFFSITE_OT_voxelize_mesh(bpy.types.Operator):
         max_z = math.ceil(max(c.z for c in corners))
 
         est_cells = (max_x - min_x + 1) * (max_y - min_y + 1) * (max_z - min_z + 1)
-        if est_cells > 200000:
-            self.report(
-                {"ERROR"},
-                f"Bounding volume ({est_cells} voxels) exceeds 200,000-cell limit. Scale down the mesh first.",
-            )
+        if est_cells > 25000:
+            self.report({"ERROR"}, f"Bounding volume ({est_cells} cells) exceeds 25,000-cell limit. Scale down mesh.")
             return {"CANCELLED"}
 
         bvh = BVHTree.FromObject(eval_obj, depsgraph)
         eval_mesh = eval_obj.to_mesh()
+        added = 0
         try:
             mats = list(eval_mesh.materials)
             poly_mat_indices = [p.material_index for p in eval_mesh.polygons]
-            mat_proto_cache: dict[int, int] = {}
+            mat_bid_cache: dict[int, str] = {}
 
-            def proto_for_poly(poly_idx: int) -> int:
+            def block_for_poly(poly_idx: int) -> str:
                 if not settings.voxelize_match_color:
-                    return resolve_block_index(scene, settings.active_block_id)
+                    return settings.active_block_id
                 if poly_idx < 0 or poly_idx >= len(poly_mat_indices):
-                    return resolve_block_index(scene, settings.active_block_id)
-                mat_slot = poly_mat_indices[poly_idx]
-                if mat_slot not in mat_proto_cache:
+                    return settings.active_block_id
+                slot = poly_mat_indices[poly_idx]
+                if slot not in mat_bid_cache:
                     rgba = (0.5, 0.5, 0.5, 1.0)
-                    if 0 <= mat_slot < len(mats) and mats[mat_slot] is not None:
-                        rgba = tuple(mats[mat_slot].diffuse_color)
-                    mat_proto_cache[mat_slot] = nearest_catalog_block(rgba)
-                return mat_proto_cache[mat_slot]
+                    if 0 <= slot < len(mats) and mats[slot] is not None:
+                        rgba = tuple(mats[slot].diffuse_color)
+                    mat_bid_cache[slot] = CATALOG[nearest_catalog_block(rgba)].block_id
+                return mat_bid_cache[slot]
 
-            voxel_map = read_voxel_dict(scene)
-            added = 0
             fill_interior = bool(settings.voxelize_fill_interior)
             shell_threshold = 0.72
             ray_dir_local = (inv_mat.to_3x3() @ Vector((1.0, 0.137, 0.071))).normalized()
 
-            for bx in range(min_x, max_x):
-                for by in range(min_y, max_y):
-                    for bz in range(min_z, max_z):
-                        world_center = Vector((bx + 0.5, by + 0.5, bz + 0.5))
+            for bx in range(min_x, max_x + 1):
+                for by in range(min_y, max_y + 1):
+                    for bz in range(min_z, max_z + 1):
+                        world_center = Vector((float(bx), float(by), float(bz)))
                         local_center = inv_mat @ world_center
                         nearest_loc, _normal, poly_idx, _dist = bvh.find_nearest(local_center)
                         if nearest_loc is None:
                             continue
                         world_dist = ((world_mat @ nearest_loc) - world_center).length
                         occupied = world_dist <= shell_threshold
-
                         if not occupied and fill_interior:
-                            # Odd-even ray parity test in local object space
                             hits = 0
                             probe = local_center.copy()
                             for _ in range(32):
@@ -292,287 +346,151 @@ class OFFSITE_OT_voxelize_mesh(bpy.types.Operator):
                                 hits += 1
                                 probe = h_loc + ray_dir_local * 1e-4
                             occupied = (hits % 2) == 1
-
                         if occupied:
-                            voxel_map[(bx, by, bz)] = VoxelRecord(proto_idx=proto_for_poly(poly_idx))
+                            spawn_block_object(
+                                context,
+                                block_for_poly(poly_idx),
+                                location=(bx, by, bz),
+                                collection=vox_col,
+                                select=False,
+                            )
                             added += 1
-
-            write_voxel_dict(scene, voxel_map)
         finally:
             eval_obj.to_mesh_clear()
 
-        self.report({"INFO"}, f"Voxelized '{source_obj.name}' into {added} Bedrock block(s).")
+        self.report({"INFO"}, f"Voxelized '{source_obj.name}' into {added} selectable Bedrock block object(s).")
         return {"FINISHED"}
 
 
 class OFFSITE_OT_load_sample_pavilion(bpy.types.Operator):
     bl_idname = "offsite.load_sample_pavilion"
     bl_label = "Load Starter Pavilion"
-    bl_description = "Generate a multi-block Offsite Starter Pavilion showcasing stairs, slabs, pillars, glass, and hanging lanterns"
+    bl_description = "Spawn the 327-block Offsite Starter Pavilion as native textured Blender objects"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context: bpy.types.Context):
         scene = context.scene
-        ensure_voxel_grid(scene)
+        configure_native_blender_environment(context, enable_snap=True)
+        build_col = ensure_build_collection(scene)
 
-        def pid(block_id: str) -> int:
-            return resolve_block_index(scene, block_id)
+        # Clear existing Offsite block objects before spawning fresh pavilion
+        for obj in list(scene.objects):
+            if is_offsite_block_object(obj):
+                bpy.data.objects.remove(obj, do_unlink=True)
 
-        stone_bricks = pid("minecraft:stone_bricks")
-        chiseled = pid("minecraft:chiseled_stone_bricks")
-        stone_stairs = pid("minecraft:stone_brick_stairs")
-        oak_planks = pid("minecraft:oak_planks")
-        spruce_planks = pid("minecraft:spruce_planks")
-        oak_log = pid("minecraft:oak_log")
-        oak_stairs = pid("minecraft:oak_stairs")
-        spruce_slab = pid("minecraft:spruce_slab")
-        glass_pane = pid("minecraft:glass_pane")
-        oak_fence = pid("minecraft:oak_fence")
-        lantern = pid("minecraft:lantern")
-        sea_lantern = pid("minecraft:sea_lantern")
+        spec: dict[tuple[int, int, int], tuple[str, str, int, int, int]] = {}
 
-        voxels: dict[tuple[int, int, int], VoxelRecord] = {}
+        def put(x: int, y: int, z: int, bid: str, shape: str = "CUBE", facing: int = 0, half: int = 0, axis: int = 0) -> None:
+            spec[(x, y, z)] = (bid, shape, facing, half, axis)
 
-        # 1. Foundation platform: x in [0..8], y in [0..8], z = 0
+        # 1. Foundation platform (x=0..8, y=0..8, z=0)
         for x in range(0, 9):
             for y in range(0, 9):
                 is_edge = x in (0, 8) or y in (0, 8)
-                is_center = x == 4 and y == 4
-                if is_center:
-                    voxels[(x, y, 0)] = VoxelRecord(sea_lantern)
+                if x == 4 and y == 4:
+                    put(x, y, 0, "minecraft:sea_lantern")
                 elif is_edge:
-                    voxels[(x, y, 0)] = VoxelRecord(chiseled if (x in (0, 8) and y in (0, 8)) else stone_bricks)
+                    bid = "minecraft:chiseled_stone_bricks" if (x in (0, 8) and y in (0, 8)) else "minecraft:stone_bricks"
+                    put(x, y, 0, bid)
                 else:
-                    checker = (x + y) % 2 == 0
-                    voxels[(x, y, 0)] = VoxelRecord(oak_planks if checker else spruce_planks)
+                    put(x, y, 0, "minecraft:oak_planks" if (x + y) % 2 == 0 else "minecraft:spruce_planks")
 
-        # 2. South entrance stairs at y = -1 ascending toward North (+Y -> facing=0)
+        # 2. South entrance stairs ascending North (+Y -> facing=0)
         for x in (3, 4, 5):
-            voxels[(x, -1, 0)] = VoxelRecord(stone_stairs, facing=0, vertical_half=0)
+            put(x, -1, 0, "minecraft:stone_brick_stairs", "STAIR", facing=0, half=0)
 
-        # 3. Four vertical oak log corner pillars: z in [1..4]
+        # 3. Four vertical oak log corner pillars (z=1..4)
         for x in (0, 8):
             for y in (0, 8):
                 for z in range(1, 5):
-                    voxels[(x, y, z)] = VoxelRecord(oak_log, pillar_axis=0)
+                    put(x, y, z, "minecraft:oak_log", "PILLAR", axis=0)
 
-        # 4. Horizontal timber tie-beams at z = 4
+        # 4. Horizontal timber tie-beams at z=4
         for x in range(1, 8):
-            voxels[(x, 0, 4)] = VoxelRecord(oak_log, pillar_axis=1)  # East-West (X)
-            voxels[(x, 8, 4)] = VoxelRecord(oak_log, pillar_axis=1)
+            put(x, 0, 4, "minecraft:oak_log", "PILLAR", axis=1)
+            put(x, 8, 4, "minecraft:oak_log", "PILLAR", axis=1)
         for y in range(1, 8):
-            voxels[(0, y, 4)] = VoxelRecord(oak_log, pillar_axis=2)  # North-South (Z)
-            voxels[(8, y, 4)] = VoxelRecord(oak_log, pillar_axis=2)
+            put(0, y, 4, "minecraft:oak_log", "PILLAR", axis=2)
+            put(8, y, 4, "minecraft:oak_log", "PILLAR", axis=2)
 
-        # 5. Perimeter walls, railings, and glass windows (z in [1..3])
+        # 5. Perimeter walls, railings, and glass windows (z=1..3)
         for x in range(1, 8):
-            # North back wall (y = 8)
-            voxels[(x, 8, 1)] = VoxelRecord(stone_bricks)
-            voxels[(x, 8, 2)] = VoxelRecord(glass_pane if x in (2, 3, 5, 6) else oak_planks, facing=0)
-            voxels[(x, 8, 3)] = VoxelRecord(glass_pane if x in (2, 3, 5, 6) else oak_planks, facing=0)
-            # South front entrance (y = 0, doorway open at x in 3..5)
+            put(x, 8, 1, "minecraft:stone_bricks")
+            for z in (2, 3):
+                if x in (2, 3, 5, 6):
+                    put(x, 8, z, "minecraft:glass_pane", "PANE", facing=0)
+                else:
+                    put(x, 8, z, "minecraft:oak_planks")
             if x not in (3, 4, 5):
-                voxels[(x, 0, 1)] = VoxelRecord(oak_fence)
-                voxels[(x, 0, 3)] = VoxelRecord(oak_stairs, facing=2, vertical_half=1)
+                put(x, 0, 1, "minecraft:oak_fence", "FENCE")
+                put(x, 0, 3, "minecraft:oak_stairs", "STAIR", facing=2, half=1)
 
         for y in range(1, 8):
             for x in (0, 8):
-                voxels[(x, y, 1)] = VoxelRecord(stone_bricks if y in (1, 7) else oak_fence)
+                put(x, y, 1, "minecraft:stone_bricks" if y in (1, 7) else "minecraft:oak_fence", "CUBE" if y in (1, 7) else "FENCE")
                 if y in (1, 7):
-                    voxels[(x, y, 2)] = VoxelRecord(oak_planks)
-                    voxels[(x, y, 3)] = VoxelRecord(oak_planks)
+                    put(x, y, 2, "minecraft:oak_planks")
+                    put(x, y, 3, "minecraft:oak_planks")
 
         # 6. Pitched gable roof along X with East/West stair slopes and spruce ridge slabs
-        # Eaves at z=5 (x=-1..9), steps rising inward to ridge at x=4, z=7
         for y in range(-1, 10):
-            # West slope (ascending East -> facing=1)
-            voxels[(-1, y, 4)] = VoxelRecord(oak_stairs, facing=1, vertical_half=0)
-            voxels[(0, y, 5)] = VoxelRecord(oak_stairs, facing=1, vertical_half=0)
-            voxels[(1, y, 6)] = VoxelRecord(oak_stairs, facing=1, vertical_half=0)
-            voxels[(2, y, 7)] = VoxelRecord(oak_stairs, facing=1, vertical_half=0)
-            # East slope (ascending West -> facing=3)
-            voxels[(9, y, 4)] = VoxelRecord(oak_stairs, facing=3, vertical_half=0)
-            voxels[(8, y, 5)] = VoxelRecord(oak_stairs, facing=3, vertical_half=0)
-            voxels[(7, y, 6)] = VoxelRecord(oak_stairs, facing=3, vertical_half=0)
-            voxels[(6, y, 7)] = VoxelRecord(oak_stairs, facing=3, vertical_half=0)
-            # Center flat roof deck + crown slabs
-            voxels[(3, y, 7)] = VoxelRecord(spruce_slab, vertical_half=1)
-            voxels[(4, y, 8)] = VoxelRecord(spruce_slab, vertical_half=0)
-            voxels[(5, y, 7)] = VoxelRecord(spruce_slab, vertical_half=1)
+            put(-1, y, 4, "minecraft:oak_stairs", "STAIR", facing=1, half=0)
+            put(0, y, 5, "minecraft:oak_stairs", "STAIR", facing=1, half=0)
+            put(1, y, 6, "minecraft:oak_stairs", "STAIR", facing=1, half=0)
+            put(2, y, 7, "minecraft:oak_stairs", "STAIR", facing=1, half=0)
+            put(9, y, 4, "minecraft:oak_stairs", "STAIR", facing=3, half=0)
+            put(8, y, 5, "minecraft:oak_stairs", "STAIR", facing=3, half=0)
+            put(7, y, 6, "minecraft:oak_stairs", "STAIR", facing=3, half=0)
+            put(6, y, 7, "minecraft:oak_stairs", "STAIR", facing=3, half=0)
+            put(3, y, 7, "minecraft:spruce_slab", "SLAB", half=1)
+            put(4, y, 8, "minecraft:spruce_slab", "SLAB", half=0)
+            put(5, y, 7, "minecraft:spruce_slab", "SLAB", half=1)
 
         # Gable infill triangles on North (y=8) and South (y=0)
         for y in (0, 8):
             for x in range(1, 8):
-                voxels[(x, y, 5)] = VoxelRecord(oak_planks)
+                put(x, y, 5, "minecraft:oak_planks")
             for x in range(2, 7):
-                voxels[(x, y, 6)] = VoxelRecord(oak_planks)
+                put(x, y, 6, "minecraft:oak_planks")
             for x in range(3, 6):
-                voxels[(x, y, 7)] = VoxelRecord(oak_planks)
+                put(x, y, 7, "minecraft:oak_planks")
 
-        # 7. Hanging lanterns inside and at the front entrance
-        voxels[(2, 0, 3)] = VoxelRecord(lantern, vertical_half=1)
-        voxels[(6, 0, 3)] = VoxelRecord(lantern, vertical_half=1)
-        voxels[(4, 4, 6)] = VoxelRecord(lantern, vertical_half=1)
+        # 7. Hanging lanterns (rotated 180 deg around Y -> hanging=1)
+        put(2, 0, 3, "minecraft:lantern", "LANTERN", half=1)
+        put(6, 0, 3, "minecraft:lantern", "LANTERN", half=1)
+        put(4, 4, 6, "minecraft:lantern", "LANTERN", half=1)
 
-        write_voxel_dict(scene, voxels)
+        for (x, y, z), (bid, shape, facing, half, axis) in sorted(spec.items()):
+            rot = compute_instance_euler(shape, facing=facing, vertical_half=half, pillar_axis=axis)
+            spawn_block_object(
+                context,
+                bid,
+                location=(x, y, z),
+                rotation_euler=rot,
+                collection=build_col,
+                select=False,
+            )
+
         scene.offsite.pack_name = "Offsite Starter Pavilion"
         scene.offsite.build_slug = "starter_pavilion"
-        self.report({"INFO"}, f"Loaded Offsite Starter Pavilion ({len(voxels)} blocks).")
+        self.report({"INFO"}, f"Spawned Offsite Starter Pavilion ({len(spec)} native textured block objects).")
         return {"FINISHED"}
 
 
 class OFFSITE_OT_clear_build(bpy.types.Operator):
     bl_idname = "offsite.clear_build"
     bl_label = "Clear Build"
-    bl_description = "Remove all placed blocks from Offsite_VoxelGrid"
+    bl_description = "Delete all Offsite block objects from the scene"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context: bpy.types.Context):
-        write_voxel_dict(context.scene, {})
-        self.report({"INFO"}, "Cleared Offsite build.")
+        removed = 0
+        for obj in list(context.scene.objects):
+            if is_offsite_block_object(obj):
+                bpy.data.objects.remove(obj, do_unlink=True)
+                removed += 1
+        self.report({"INFO"}, f"Cleared {removed} Offsite block object(s).")
         return {"FINISHED"}
-
-
-class OFFSITE_OT_modal_builder(bpy.types.Operator):
-    bl_idname = "offsite.modal_builder"
-    bl_label = "Interactive Block Builder"
-    bl_description = (
-        "Click in the 3D Viewport to place/break Minecraft Bedrock blocks on the 1m voxel grid "
-        "(LMB: Place, RMB/X: Break, Alt+LMB: Pick Block, R: Rotate, V: Flip Half, A: Pillar Axis, Esc/Q: Exit)"
-    )
-    bl_options = {"REGISTER", "UNDO"}
-
-    _hit_cell: tuple[int, int, int] | None = None
-    _place_cell: tuple[int, int, int] | None = None
-
-    def _update_header(self, context: bpy.types.Context) -> None:
-        settings = context.scene.offsite
-        area = context.area
-        if area is None:
-            return
-        facing_txt = _FACING_LABELS[int(settings.active_facing) % 4]
-        half_txt = _HALF_LABELS[1 if int(settings.active_vertical_half) else 0]
-        axis_txt = _AXIS_LABELS[int(settings.active_pillar_axis) % 3]
-        area.header_text_set(
-            f"Offsite Builder | Block: {settings.active_block_id} | Facing[R]: {facing_txt} | "
-            f"Half[V]: {half_txt} | Axis[A]: {axis_txt} | "
-            f"LMB: Place | RMB/X: Break | Alt+LMB: Pick | Esc/Q: Done"
-        )
-
-    def _update_cursor(self, context: bpy.types.Context, event: bpy.types.Event) -> None:
-        region = context.region
-        rv3d = context.region_data
-        if region is None or rv3d is None:
-            return
-        coord = (event.mouse_region_x, event.mouse_region_y)
-        ray_origin = region_2d_to_origin_3d(region, rv3d, coord)
-        ray_dir = region_2d_to_vector_3d(region, rv3d, coord).normalized()
-        self._hit_cell, self._place_cell = raycast_voxel_scene(context, ray_origin, ray_dir)
-
-        cursor_obj = ensure_cursor(context.scene)
-        if self._place_cell is not None:
-            cursor_obj.hide_viewport = False
-            cursor_obj.location = (
-                float(self._place_cell[0]),
-                float(self._place_cell[1]),
-                float(self._place_cell[2]),
-            )
-        else:
-            cursor_obj.hide_viewport = True
-
-    def _finish(self, context: bpy.types.Context) -> None:
-        cursor_obj = bpy.data.objects.get(CURSOR_OBJECT_NAME)
-        if cursor_obj is not None:
-            cursor_obj.hide_viewport = True
-        if context.area is not None:
-            context.area.header_text_set(None)
-
-    def invoke(self, context: bpy.types.Context, event: bpy.types.Event):
-        if context.area is None or context.area.type != "VIEW_3D":
-            self.report({"WARNING"}, "Launch the Interactive Block Builder from a 3D Viewport.")
-            return {"CANCELLED"}
-        ensure_voxel_grid(context.scene)
-        self._update_cursor(context, event)
-        self._update_header(context)
-        context.window_manager.modal_handler_add(self)
-        return {"RUNNING_MODAL"}
-
-    def modal(self, context: bpy.types.Context, event: bpy.types.Event):
-        scene = context.scene
-        settings = scene.offsite
-
-        # Pass viewport navigation straight through to Blender
-        if event.type in {"MIDDLEMOUSE", "WHEELUPMOUSE", "WHEELDOWNMOUSE", "TRACKPADPAN", "TRACKPADZOOM"}:
-            return {"PASS_THROUGH"}
-
-        if event.type in {"ESC", "Q"} and event.value == "PRESS":
-            self._finish(context)
-            return {"FINISHED"}
-
-        if event.type == "MOUSEMOVE":
-            self._update_cursor(context, event)
-            return {"RUNNING_MODAL"}
-
-        if event.type == "R" and event.value == "PRESS":
-            settings.active_facing = str((int(settings.active_facing) + 1) % 4)
-            self._update_header(context)
-            return {"RUNNING_MODAL"}
-
-        if event.type == "V" and event.value == "PRESS":
-            settings.active_vertical_half = "0" if int(settings.active_vertical_half) else "1"
-            self._update_header(context)
-            return {"RUNNING_MODAL"}
-
-        if event.type == "A" and event.value == "PRESS":
-            settings.active_pillar_axis = str((int(settings.active_pillar_axis) + 1) % 3)
-            self._update_header(context)
-            return {"RUNNING_MODAL"}
-
-        # Eyedropper Pick Block: Alt + LMB
-        if event.type == "LEFTMOUSE" and event.value == "PRESS" and event.alt:
-            self._update_cursor(context, event)
-            if self._hit_cell is not None:
-                voxel_map = read_voxel_dict(scene)
-                rec = voxel_map.get(self._hit_cell)
-                all_defs = get_all_block_defs(scene)
-                if rec is not None and 0 <= rec.proto_idx < len(all_defs):
-                    settings.active_block_id = all_defs[rec.proto_idx].block_id
-                    settings.active_facing = str(rec.facing % 4)
-                    settings.active_vertical_half = str(1 if rec.vertical_half else 0)
-                    settings.active_pillar_axis = str(rec.pillar_axis % 3)
-                    settings.active_waterlogged = bool(rec.waterlogged)
-                    self._update_header(context)
-            return {"RUNNING_MODAL"}
-
-        # Place block: LMB (not Alt)
-        if event.type == "LEFTMOUSE" and event.value == "PRESS" and not event.alt:
-            self._update_cursor(context, event)
-            if self._place_cell is not None:
-                voxel_map = read_voxel_dict(scene)
-                proto_idx = resolve_block_index(scene, settings.active_block_id)
-                voxel_map[self._place_cell] = VoxelRecord(
-                    proto_idx=proto_idx,
-                    facing=int(settings.active_facing),
-                    vertical_half=int(settings.active_vertical_half),
-                    pillar_axis=int(settings.active_pillar_axis),
-                    waterlogged=bool(settings.active_waterlogged),
-                )
-                write_voxel_dict(scene, voxel_map)
-                self._update_cursor(context, event)
-            return {"RUNNING_MODAL"}
-
-        # Break block: RMB or X
-        if event.type in {"RIGHTMOUSE", "X"} and event.value == "PRESS":
-            self._update_cursor(context, event)
-            if self._hit_cell is not None:
-                voxel_map = read_voxel_dict(scene)
-                if self._hit_cell in voxel_map:
-                    del voxel_map[self._hit_cell]
-                    write_voxel_dict(scene, voxel_map)
-                    self._update_cursor(context, event)
-            return {"RUNNING_MODAL"}
-
-        return {"PASS_THROUGH"}
 
 
 class OFFSITE_OT_copy_command(bpy.types.Operator):
@@ -596,7 +514,7 @@ class OFFSITE_OT_copy_command(bpy.types.Operator):
 class OFFSITE_OT_export_mcpack(bpy.types.Operator, ExportHelper):
     bl_idname = "offsite.export_mcpack"
     bl_label = "Export Realm Behavior Pack (.mcpack)"
-    bl_description = "Export the current Offsite build as a coordinate-targeted Bedrock & Realm Behavior Pack"
+    bl_description = "Export all Offsite block objects (including Array/Mirror modifiers) as a Realm Behavior Pack"
     bl_options = {"REGISTER"}
 
     filename_ext = ".mcpack"
@@ -618,7 +536,7 @@ class OFFSITE_OT_export_mcpack(bpy.types.Operator, ExportHelper):
         settings = scene.offsite
 
         try:
-            voxels = collect_placed_voxels(scene)
+            voxels = collect_placed_voxels(context)
             slug = sanitize_slug(settings.build_slug or settings.pack_name, fallback="build")
             pack_name = settings.pack_name.strip() or f"Offsite {slug}"
             target_mc = (int(settings.target_x), int(settings.target_y), int(settings.target_z))
@@ -676,14 +594,15 @@ class OFFSITE_OT_export_mcpack(bpy.types.Operator, ExportHelper):
 
 CLASSES = (
     OFFSITE_OT_init_session,
-    OFFSITE_OT_select_block,
+    OFFSITE_OT_toggle_grid_snap,
+    OFFSITE_OT_palette_click,
+    OFFSITE_OT_replace_selected,
+    OFFSITE_OT_snap_selected,
     OFFSITE_OT_add_custom_block,
-    OFFSITE_OT_place_block,
     OFFSITE_OT_fill_box,
     OFFSITE_OT_voxelize_mesh,
     OFFSITE_OT_load_sample_pavilion,
     OFFSITE_OT_clear_build,
-    OFFSITE_OT_modal_builder,
     OFFSITE_OT_copy_command,
     OFFSITE_OT_export_mcpack,
 )
