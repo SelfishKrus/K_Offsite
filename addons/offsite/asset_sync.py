@@ -70,7 +70,7 @@ def decode_rgba_png(data: bytes) -> tuple[int, int, bytearray]:
         pos += length + 4  # skip CRC
         if ctype == b"IHDR":
             width, height, bit_depth, color_type, _comp, _filt, interlace = struct.unpack(">IIBBBBB", cdata)
-            if bit_depth != 8 or interlace != 0:
+            if bit_depth not in (1, 2, 4, 8) or interlace != 0:
                 raise ValueError(f"Unsupported PNG bit_depth={bit_depth} interlace={interlace}")
         elif ctype == b"PLTE":
             palette = [(cdata[i], cdata[i + 1], cdata[i + 2]) for i in range(0, len(cdata), 3)]
@@ -82,9 +82,11 @@ def decode_rgba_png(data: bytes) -> tuple[int, int, bytearray]:
             break
 
     raw = zlib.decompress(b"".join(idat_chunks))
-    bpp_map = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
-    bpp = bpp_map[color_type]
-    stride = width * bpp
+    channels_map = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+    channels = channels_map[color_type]
+    bits_per_pixel = channels * bit_depth
+    bpp = max(1, (bits_per_pixel + 7) // 8)
+    stride = (width * bits_per_pixel + 7) // 8
     recon = bytearray(height * stride)
 
     def paeth(a: int, b: int, c: int) -> int:
@@ -121,6 +123,25 @@ def decode_rgba_png(data: bytes) -> tuple[int, int, bytearray]:
             recon[row_off + x] = out_v
 
     rgba = bytearray(width * height * 4)
+    if bit_depth < 8:
+        mask = (1 << bit_depth) - 1
+        px_per_byte = 8 // bit_depth
+        for y in range(height):
+            row_off = y * stride
+            for x in range(width):
+                byte_val = recon[row_off + (x // px_per_byte)]
+                shift = 8 - bit_depth * ((x % px_per_byte) + 1)
+                sample = (byte_val >> shift) & mask
+                di = (y * width + x) * 4
+                if color_type == 3:
+                    r, g, b = palette[sample]
+                    a = trns[sample] if sample < len(trns) else 255
+                    rgba[di : di + 4] = bytes((r, g, b, a))
+                else:
+                    v = int(round((sample * 255) / mask))
+                    rgba[di : di + 4] = bytes((v, v, v, 255))
+        return width, height, rgba
+
     if color_type == 6:
         rgba[:] = recon
     elif color_type == 2:
@@ -310,6 +331,26 @@ def _render_isometric_icon(
             ((0.0, 0.4375, 0.68), (1.0, 0.5625, 0.84)),
             ((0.0, 0.4375, 0.28), (1.0, 0.5625, 0.44)),
         ]
+    elif shape == "WALL":
+        boxes = [
+            ((0.25, 0.25, 0.0), (0.75, 0.75, 1.0)),
+            ((0.0, 0.3125, 0.0), (1.0, 0.6875, 0.875)),
+        ]
+    elif shape == "FENCE_GATE":
+        boxes = [
+            ((0.0, 0.4375, 0.3125), (0.125, 0.5625, 1.0)),
+            ((0.875, 0.4375, 0.3125), (1.0, 0.5625, 1.0)),
+            ((0.125, 0.4375, 0.375), (0.875, 0.5625, 0.9375)),
+        ]
+    elif shape == "TRAPDOOR":
+        boxes = [((0.0, 0.0, 0.0), (1.0, 1.0, 0.1875))]
+    elif shape == "CHAIN":
+        boxes = [((0.40625, 0.40625, 0.0), (0.59375, 0.59375, 1.0))]
+    elif shape == "ROD":
+        boxes = [
+            ((0.25, 0.25, 0.0), (0.75, 0.75, 0.125)),
+            ((0.4375, 0.4375, 0.125), (0.5625, 0.5625, 1.0)),
+        ]
     else:
         boxes = [((0.0, 0.0, 0.0), (1.0, 1.0, 1.0))]
 
@@ -406,7 +447,7 @@ def generate_block_icon_file(
     ICONS_DIR.mkdir(parents=True, exist_ok=True)
     ft = block_def.textures
 
-    if (block_def.shape in ("LANTERN", "TORCH") or ft.item_icon == "item_hopper") and ft.item_icon and ft.item_icon in tex_cache:
+    if (block_def.shape in ("LANTERN", "TORCH", "CHAIN") or ft.item_icon == "item_hopper") and ft.item_icon and ft.item_icon in tex_cache:
         w, h, rgba = tex_cache[ft.item_icon]
         icon_rgba = _upscale_nearest_rgba(w, h, rgba, out_size=64, margin=4)
     elif block_def.shape == "PANE":

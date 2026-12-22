@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "offsite"
-version = "0.3.0"
+version = "0.4.0"
 name = "Offsite"
 tagline = "Build, import Bedrock/Realm maps, and export behavior packs"
 maintainer = "SelfishKrus"

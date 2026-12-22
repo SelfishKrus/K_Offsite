@@ -2,7 +2,7 @@
 
 > **中文用户请阅读**：📖 [**中文用户手册（含 3 段操作演示视频与步骤截图）**](docs/USER_MANUAL_CN.md)
 
-**Offsite** (`v0.3.0`) is a Blender 4.2+ / 5.2+ Extension for **Minecraft Bedrock Edition & Realms**: build from scratch using **official Minecraft textures**, an **image-led icon palette**, and **100% native Blender object controls**, or **import any coordinate range from a Bedrock / Realm map into Blender**, edit it natively, and **export it back to replace edited & deleted blocks** while **restoring special container & BlockEntity states** (chests with items & enchantments, double chests, barrels, shulker boxes, furnaces, hoppers, signs, and waterlogged states).
+**Offsite** (`v0.4.0`) is a Blender 4.2+ / 5.2+ Extension for **Minecraft Bedrock Edition & Realms**: build from scratch using **642 official Bedrock 1.26.70 architecture blocks** with **official Minecraft textures**, an **image-led icon palette**, and **100% native Blender object & modifier workflows**, or **import any coordinate range from a Bedrock / Realm map into Blender**, edit it natively, and **export it back to replace edited & deleted blocks** while **restoring special container & BlockEntity states** (chests with items & enchantments, double chests, barrels, shulker boxes, furnaces, hoppers, signs, and waterlogged states).
 
 ![Offsite Official Icon Palette & Native Textured Blocks](docs/images/01_palette_ui.png)
 
@@ -10,16 +10,16 @@
 
 ## Features
 
-- **Official Minecraft Bedrock Textures (98 Built-in Blocks + Auto-Registration)**
-  - Bundled official vanilla Bedrock textures (`Mojang/bedrock-samples`, 112 normalized `16×16` PNG textures & 98 `64×64` PNG icons) with crisp pixel-art **`Closest` interpolation**, upright world-aligned UVs, and Solid-mode Texture shading (`color_type = 'TEXTURE'`).
-  - Includes full container & workstation blocks (`chest`, `trapped_chest`, `barrel`, `undyed_shulker_box`, `furnace`, `blast_furnace`, `smoker`, `dispenser`, `dropper`, `hopper`, `crafting_table`) and automatically registers unknown Bedrock block IDs offline during map import while preserving their raw NBT block states.
-- **Image-Led Creative-Inventory UI & Native `Shift + A` Menu**
-  - Large active-block official icon selector (`template_icon_view` popup gallery) paired with a dense 5-column **official Minecraft icon grid**, icon-only category tabs, and a **preserved container/BlockEntity status badge** (`PACKAGE` icon) for the selected block.
-  - Native **`Shift + A → Offsite Bedrock Block`** menu with official icons for every block.
-- **100% Native Blender Workflow (Zero Custom Modal Hijacking)**
-  - Every placed or imported block is a real selectable Blender object sharing a lightweight linked textured `Mesh` datablock inside `Offsite_Build`.
-  - Build and remodel using standard Blender muscle memory: **`G`** (1 m absolute grid snap), **`R`** (90° rotation snap), **`Shift+D` / `Alt+D`**, **`X` / `Delete`**, **`Ctrl+Z`**, **`S -1` / `Ctrl+M`**, and **unapplied `Array` / `Mirror` modifiers**.
-  - One-click **Add** vs. **Swap** icon mode (or **`Alt` / `Shift` + Click** any block icon to swap selected blocks in-place).
+- **Complete Latest Bedrock Edition Architecture Library (642 Built-in Blocks + Auto-Registration)**
+  - Bundled official vanilla Bedrock `1.26.70` textures (`Mojang/bedrock-samples`, 458 normalized `16×16` PNG textures & 642 `64×64` PNG icons) with crisp pixel-art **`Closest` interpolation**, upright world-aligned UVs, and Solid-mode Texture shading (`color_type = 'TEXTURE'`).
+  - Covers every architecture family in latest Bedrock Edition: all 13 wood/hyphae sets (including Pale Oak & Poplar), Resin/Cinnabar/Sulfur/Calcite/Tuff/Mud/Deepslate/Blackstone/Copper/Prismarine/Purpur/Quartz/Sandstone/Packed Ice/Snow masonry, all ~98 stairs, all ~100 slabs, all 37 walls, all fences/gates/trapdoors (including vertical open shutters), metal bars & chains, all 16 colors of concrete, terracotta, glazed terracotta, wool, stained glass & panes, all lighting & containers.
+- **Image-Led Creative-Inventory UI, Explicit Add & Spawn Coordinate Offset**
+  - Clicking any official block icon in the 5-column palette grid (with automatic pagination when browsing >100 blocks) or hero popup gallery **only selects** the active block—blocks spawn **only when you click `Add Block`** (or invoke native `Shift + A → Offsite Bedrock Block`).
+  - Includes an integer **`Spawn Offset (X, Y, Z)`** right under `Add Block` to offset newly spawned blocks, starter pavilions, and voxelized meshes directly from the 3D Cursor.
+- **100% Native Blender Workflow, Block Groups & Modifier Support**
+  - Every placed or imported block is a real selectable Blender object sharing a lightweight linked textured `Mesh` datablock inside `Offsite_Build`, using native **`G`**, **`R`**, **`Shift+D` / `Alt+D`**, **`X`**, and **`Ctrl+Z`**.
+  - **Native Block Groups (`Group Selected` / `Edit Source` / `Ungroup / Bake`)**: Group any set of heterogeneous blocks into a native Blender **Collection + Geometry Nodes Mesh host** (`BlockGroup`) and stack **native Blender modifiers (`Array`, `Mirror`, `Curve`, `Lattice`, `Simple Deform`)** on the whole group—native **`Ctrl+J`** joined multi-block meshes with modifiers also export seamlessly with exact per-block IDs, orientations, and merge-safe mirroring.
+  - **Boundary-Aligned Mesh Voxelizer (`Voxelize from Boundary`)**: Aligns `1 m` voxel cells to the mesh's bounding-box edge so exact dimensions (such as a `3×3×3 m` cube) voxelize cleanly into exact `3×3×3` blocks.
 - **Minecraft Bedrock & Realm Coordinate-Range Map Import (`From..To`)**
   - Pure-Python Mojang LevelDB reader (supports `CURRENT`/`MANIFEST`, SSTable `.ldb` Index-filtered blocks with raw-deflate/zlib decompression, `.log` WAL overlay, SubChunk `v8/v9`, and BlockEntity `0x31` NBT).
   - Supports **Local World Folders** (with automatic Windows Bedrock/GDK world & downloaded-Realm scanner), **`.mcworld` / `.mcstructure` archives**, and **Direct Realm Cloud Download** via Microsoft/Xbox Live device-code sign-in.
@@ -39,10 +39,10 @@ K_Offsite/
 │   ├── images/                          # 5 live Blender 5.2 UI screenshots
 │   └── videos/                          # 3 recorded 720p H.264 MP4 tutorials (with CN subtitles)
 ├── addons/
-│   └── offsite/                         # Blender 4.2+ / 5.2+ Extension Add-on (v0.3.0)
+│   └── offsite/                         # Blender 4.2+ / 5.2+ Extension Add-on (v0.4.0)
 │       ├── blender_manifest.toml        # Blender Extension manifest
 │       ├── __init__.py                  # Extension registration & Shift+A menu hook
-│       ├── catalog.py                   # 98 Bedrock 1.21+ block definitions & state codecs
+│       ├── catalog.py                   # 642 Bedrock 1.26.70 architecture blocks & state codecs
 │       ├── asset_sync.py                # Official Mojang texture normalizer & 64x64 icon renderer
 │       ├── icons.py                     # bpy.utils.previews official icon loader
 │       ├── nbt_le.py                    # Pure-Python Little-Endian Bedrock NBT codec
@@ -50,12 +50,12 @@ K_Offsite/
 │       ├── realms_client.py             # Microsoft/Xbox Live OAuth & Bedrock Realms API client
 │       ├── mcstructure.py               # .mcstructure serializer, region air-carving & BE restorer
 │       ├── mcpack.py                    # Behavior Pack (.mcpack) & tick state-machine generator
-│       ├── scene_grid.py                # Native textured block objects, map import & export collector
-│       ├── operators.py                 # Palette click/swap, map/Realm import, world patch & export
+│       ├── scene_grid.py                # Native blocks, Block Groups, modifier evaluator & import
+│       ├── operators.py                 # Select/Add, Offset, Groups, Boundary Voxelizer & export
 │       ├── ui.py                        # Image-led Sidebar > Offsite panels & Shift+A menu
 │       └── assets/
-│           ├── textures/                # 112 normalized 16x16 official Bedrock PNG textures
-│           └── icons/                   # 98 official 64x64 Minecraft block/item icon PNGs
+│           ├── textures/                # 458 normalized 16x16 official Bedrock PNG textures
+│           └── icons/                   # 642 official 64x64 Minecraft block/item icon PNGs
 └── mcpack/
     ├── Offsite_Starter_Pavilion.mcpack  # Ready-to-import Realm Behavior Pack (Starter Pavilion at 0, 64, 0)
     └── offsite_behavior_pack/           # Unpacked Behavior Pack source layout
@@ -68,23 +68,23 @@ K_Offsite/
 ### Option 1: Build & Auto-Install via PowerShell (Blender 4.2+ / 5.2+)
 ```powershell
 blender --command extension build --source-dir addons/offsite --output-dir dist
-blender --command extension install-file -r user_default -e dist/offsite-0.3.0.zip
+blender --command extension install-file -r user_default -e dist/offsite-0.4.0.zip
 ```
 
 ### Option 2: Install from Disk in Blender UI
-1. Build `dist/offsite-0.3.0.zip` (or download from releases).
+1. Build `dist/offsite-0.4.0.zip` (or download from releases).
 2. In Blender, open **Edit → Preferences → Get Extensions**.
-3. Click the top-right dropdown (`⌄`) → **Install from Disk...** and choose `dist/offsite-0.3.0.zip`.
+3. Click the top-right dropdown (`⌄`) → **Install from Disk...** and choose `dist/offsite-0.4.0.zip`.
 
 ---
 
 ## Workflows
 
-### 1. Build with Official Textures & Native Blender Tools
+### 1. Build with Official Textures, Native Block Groups & Modifiers
 Open **3D Viewport Sidebar (`N`) → Offsite** (or press **`Shift + A → Offsite Bedrock Block`**):
 1. Click **`1m / 90°`** (or **Init**) to configure `1.0 m` absolute grid snap, `90°` rotation snap, and Solid Texture display.
-2. Click any official Minecraft icon to place blocks at the 3D Cursor and edit with **`G` / `R` / `Shift+D` / `Alt+D` / `X` / `Array` / `Mirror`**.
-3. Use **Swap** mode (or **`Alt + Click`**) to replace selected blocks in-place.
+2. Click any official Minecraft icon to **select** that block (does not spawn automatically), optionally adjust **`Spawn Offset (X, Y, Z)`**, and click **`Add Block`** to spawn it (or **`Swap Selected`** to swap selected blocks in-place).
+3. Select multiple blocks and click **`Group Selected`** (or press native **`Ctrl+J`**) to group them and stack native Blender **`Array`**, **`Mirror`**, **`Curve`**, or **`Lattice`** modifiers onto the whole assembly—export resolves every block type and orientation automatically.
 
 ### 2. Import a Bedrock / Realm Map Range & Edit Containers
 1. Open **Import Map / Realm Region** and select **`World Folder`** (use **Scan Local / Downloaded Realms**), **`.mcworld / .mcstructure`**, or **`Realm Cloud`**.

@@ -20,10 +20,14 @@ from .icons import get_icon_id
 from .mcpack import ANIMATION_MODES, sanitize_slug
 from .scene_grid import (
     count_offsite_blocks,
+    count_offsite_groups,
     count_preserved_containers,
+    ensure_block_mesh,
     get_all_block_defs,
     get_block_def,
     is_offsite_block_object,
+    is_offsite_exportable_object,
+    is_offsite_group_object,
 )
 
 _ANCHOR_ITEMS = [
@@ -89,15 +93,30 @@ def _on_active_block_id_update(self, context: bpy.types.Context) -> None:
         pass
 
 
+def _on_waterlogged_update(self, context: bpy.types.Context) -> None:
+    obj = getattr(self, "id_data", None)
+    if obj is not None and isinstance(obj, bpy.types.Object) and self.is_offsite_block and self.block_id:
+        scene = context.scene if context is not None else bpy.context.scene
+        obj.data = ensure_block_mesh(scene, self.block_id, waterlogged=bool(self.waterlogged))
+
+
+def _on_palette_filter_update(self, context: bpy.types.Context) -> None:
+    if self.palette_page != 0:
+        self.palette_page = 0
+
+
 class OffsiteObjectProps(bpy.types.PropertyGroup):
     """Per-object metadata copied automatically by Blender on Shift+D, Alt+D, and Copy/Paste."""
 
     is_offsite_block: BoolProperty(name="Is Offsite Block", default=False)
+    is_offsite_group: BoolProperty(name="Is Offsite Block Group", default=False)
+    group_collection_name: StringProperty(name="Group Source Collection", default="")
     block_id: StringProperty(name="Bedrock Block ID", default="")
     waterlogged: BoolProperty(
         name="Waterlogged",
         description="Place water in Layer 1 of this block inside Minecraft Bedrock",
         default=False,
+        update=_on_waterlogged_update,
     )
     raw_states_b64: StringProperty(
         name="Raw Bedrock States (NBT)",
@@ -145,8 +164,21 @@ class OffsiteCloudRealmItem(bpy.types.PropertyGroup):
 
 class OffsiteSceneSettings(bpy.types.PropertyGroup):
     # Image-led palette state
-    category_filter: EnumProperty(name="Category", items=CATEGORIES, default="ALL")
-    search_filter: StringProperty(name="Search", default="")
+    category_filter: EnumProperty(
+        name="Category",
+        items=CATEGORIES,
+        default="ALL",
+        update=_on_palette_filter_update,
+    )
+    search_filter: StringProperty(name="Search", default="", update=_on_palette_filter_update)
+    palette_page: IntProperty(name="Palette Page", default=0, min=0)
+    spawn_offset: IntVectorProperty(
+        name="Spawn Offset",
+        description="Integer grid coordinate offset (X, Y, Z) added when spawning blocks",
+        size=3,
+        default=(0, 0, 0),
+        subtype="XYZ",
+    )
     click_action: EnumProperty(name="Icon Click Mode", items=_CLICK_ACTION_ITEMS, default="ADD")
     active_block_id: StringProperty(
         name="Active Block ID",
@@ -219,7 +251,12 @@ class OffsiteSceneSettings(bpy.types.PropertyGroup):
     # Box fill & mesh voxelizer
     box_min: IntVectorProperty(name="Min", size=3, default=(0, 0, 0))
     box_max: IntVectorProperty(name="Max", size=3, default=(4, 4, 0))
-    voxelize_fill_interior: BoolProperty(name="Fill Interior", default=False)
+    voxelize_from_boundary: BoolProperty(
+        name="Voxelize from Boundary",
+        description="Align 1m voxel cells to the mesh bounding box edge (e.g. a 3x3x3m cube voxelizes into 3x3x3 blocks)",
+        default=True,
+    )
+    voxelize_fill_interior: BoolProperty(name="Fill Interior", default=True)
     voxelize_match_color: BoolProperty(name="Match Material Color", default=True)
 
     # Realm Behavior Pack export settings
@@ -256,6 +293,7 @@ class VIEW3D_PT_offsite_palette(bpy.types.Panel):
         settings = scene.offsite
         bdef = get_block_def(scene, settings.active_block_id)
         block_count = count_offsite_blocks(scene)
+        group_count = count_offsite_groups(scene)
         container_count = count_preserved_containers(scene)
 
         hero = layout.box()
@@ -271,16 +309,16 @@ class VIEW3D_PT_offsite_palette(bpy.types.Panel):
 
         right = split.column(align=True)
         right.label(text=bdef.label)
-        stats_txt = f"{block_count} blocks" + (f" ({container_count} BE)" if container_count else "")
-        right.label(text=stats_txt, icon="MESH_CUBE")
+        parts = [f"{block_count} blocks"]
+        if group_count:
+            parts.append(f"{group_count} grp")
+        if container_count:
+            parts.append(f"{container_count} BE")
+        right.label(text=" | ".join(parts), icon="MESH_CUBE")
 
         act_row = right.row(align=True)
         act_row.scale_y = 1.2
-        op_add = act_row.operator("offsite.palette_click", text="", icon="ADD")
-        op_add.block_id = settings.active_block_id
-        op_add.force_add = True
-        op_add.force_replace = False
-
+        act_row.operator("offsite.spawn_block", text="", icon="ADD")
         act_row.operator("offsite.replace_selected", text="", icon="UV_SYNC_SELECT")
         act_row.operator("offsite.snap_selected", text="", icon="SNAP_GRID")
 
@@ -294,24 +332,46 @@ class VIEW3D_PT_offsite_palette(bpy.types.Panel):
         )
         snap_row.operator("offsite.init_session", text="", icon="FILE_REFRESH")
 
-        # Selected block properties & preserved container/BlockEntity status badge
+        # Selected block properties, group controls, & preserved container/BlockEntity status badge
         active_obj = context.active_object
+        selected_exportable = [o for o in context.selected_objects if is_offsite_exportable_object(o)]
         if is_offsite_block_object(active_obj):
             hero.prop(active_obj.offsite_block, "waterlogged", icon="MOD_FLUIDSIM")
             if active_obj.offsite_block.block_entity_summary:
                 be_box = hero.box()
                 be_box.label(text=active_obj.offsite_block.block_entity_summary, icon="PACKAGE")
+        elif is_offsite_group_object(active_obj):
+            grp_row = hero.row(align=True)
+            grp_row.operator("offsite.toggle_edit_group", text="Edit Source", icon="OUTLINER_COLLECTION")
+            grp_row.operator("offsite.ungroup_blocks", text="Ungroup", icon="MOD_EXPLODE")
+            mod_row = hero.row(align=True)
+            op_arr = mod_row.operator("offsite.add_group_modifier", text="+ Array", icon="MOD_ARRAY")
+            op_arr.modifier_type = "ARRAY"
+            op_mir = mod_row.operator("offsite.add_group_modifier", text="+ Mirror", icon="MOD_MIRROR")
+            op_mir.modifier_type = "MIRROR"
 
-        # Click mode & icon-only category bar
-        mode_row = layout.row(align=True)
-        mode_row.prop(settings, "click_action", expand=True)
+        if len(selected_exportable) >= 2:
+            hero.operator("offsite.group_selected_blocks", text=f"Group Selected ({len(selected_exportable)})", icon="GROUP")
+
+        # Explicit Add Block / Swap Selected buttons (choosing a block icon below only selects it!)
+        spawn_row = layout.row(align=True)
+        spawn_row.scale_y = 1.25
+        spawn_row.operator("offsite.spawn_block", text="Add Block", icon="ADD")
+        spawn_row.operator("offsite.replace_selected", text="Swap Selected", icon="UV_SYNC_SELECT")
+
+        # Spawn Coordinate Offset (X, Y, Z)
+        off_row = layout.row(align=True)
+        off_row.label(text="Offset:")
+        off_row.prop(settings, "spawn_offset", text="")
+        if any(int(v) != 0 for v in settings.spawn_offset):
+            off_row.operator("offsite.reset_spawn_offset", text="", icon="LOOP_BACK")
 
         cat_row = layout.row(align=True)
         cat_row.prop(settings, "category_filter", expand=True, icon_only=True)
 
         layout.prop(settings, "search_filter", text="", icon="VIEWZOOM")
 
-        # Image-led Creative Inventory Icon Grid
+        # Image-led Creative Inventory Icon Grid (select-only; never auto-spawns)
         query = settings.search_filter.strip().lower()
         cat = settings.category_filter
         all_defs = get_all_block_defs(scene)
@@ -322,23 +382,39 @@ class VIEW3D_PT_offsite_palette(bpy.types.Panel):
             and (not query or query in b.label.lower() or query in b.block_id.lower())
         ]
 
+        page_size = 100
+        total_filtered = len(filtered)
+        max_page = max(0, (total_filtered - 1) // page_size)
+        cur_page = max(0, min(int(settings.palette_page), max_page))
+        page_items = filtered[cur_page * page_size : (cur_page + 1) * page_size]
+
         grid_box = layout.box()
         grid = grid_box.grid_flow(row_major=True, columns=5, even_columns=True, align=True)
-        for item in filtered:
+        for item in page_items:
             cell = grid.column(align=True)
             cell.scale_x = 1.45
             cell.scale_y = 1.45
             icon_id = get_icon_id(item.block_id)
             is_sel = item.block_id == settings.active_block_id
             op = cell.operator(
-                "offsite.palette_click",
+                "offsite.select_block",
                 text="",
                 icon_value=icon_id,
                 depress=is_sel,
             )
             op.block_id = item.block_id
-            op.force_add = False
-            op.force_replace = False
+
+        if total_filtered > page_size:
+            p_start = cur_page * page_size + 1
+            p_end = min(total_filtered, (cur_page + 1) * page_size)
+            pg_row = layout.row(align=True)
+            op_prev = pg_row.operator("offsite.palette_page", text="", icon="TRIA_LEFT")
+            op_prev.delta = -1
+            op_prev.max_page = max_page
+            pg_row.label(text=f"{p_start}-{p_end} / {total_filtered}")
+            op_next = pg_row.operator("offsite.palette_page", text="", icon="TRIA_RIGHT")
+            op_next.delta = 1
+            op_next.max_page = max_page
 
         foot = layout.row(align=True)
         foot.operator("offsite.load_sample_pavilion", text="Pavilion", icon="HOME")
@@ -428,6 +504,19 @@ class VIEW3D_PT_offsite_tools(bpy.types.Panel):
         layout = self.layout
         settings = context.scene.offsite
 
+        grp_panel = layout.box()
+        grp_panel.label(text="Block Groups & Native Modifiers", icon="GROUP")
+        g1 = grp_panel.row(align=True)
+        g1.operator("offsite.group_selected_blocks", text="Group Selected", icon="GROUP")
+        g1.operator("offsite.ungroup_blocks", text="Ungroup / Bake", icon="MOD_EXPLODE")
+        g2 = grp_panel.row(align=True)
+        g2.operator("offsite.toggle_edit_group", text="Edit Source", icon="OUTLINER_COLLECTION")
+        op_a = g2.operator("offsite.add_group_modifier", text="+ Array", icon="MOD_ARRAY")
+        op_a.modifier_type = "ARRAY"
+        op_m = g2.operator("offsite.add_group_modifier", text="+ Mirror", icon="MOD_MIRROR")
+        op_m.modifier_type = "MIRROR"
+        grp_panel.label(text="Tip: Ctrl+J & any Modifiers tab stack also export", icon="INFO")
+
         box_panel = layout.box()
         box_panel.label(text="Box Fill (Grid Coords)", icon="CUBE")
         box_panel.prop(settings, "box_min")
@@ -442,6 +531,7 @@ class VIEW3D_PT_offsite_tools(bpy.types.Panel):
 
         vox_panel = layout.box()
         vox_panel.label(text="Mesh to Bedrock Blocks", icon="MOD_REMESH")
+        vox_panel.prop(settings, "voxelize_from_boundary")
         vox_panel.prop(settings, "voxelize_fill_interior")
         vox_panel.prop(settings, "voxelize_match_color")
         vox_panel.operator("offsite.voxelize_mesh", text="Voxelize Selected Mesh", icon="MESH_GRID")

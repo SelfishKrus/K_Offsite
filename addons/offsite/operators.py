@@ -19,7 +19,14 @@ from .bedrock_leveldb import (
     import_map_region,
     patch_world_region,
 )
-from .catalog import CATALOG, BlockDef, FaceTextures, compute_instance_euler, nearest_catalog_block
+from .catalog import (
+    CATALOG,
+    BlockDef,
+    FaceTextures,
+    bedrock_states_to_blender_euler,
+    compute_instance_euler,
+    nearest_catalog_block,
+)
 from .icons import reload_icons
 from .mcpack import (
     build_behavior_pack_files,
@@ -29,12 +36,19 @@ from .mcpack import (
 )
 from .mcstructure import compile_tiled_structures
 from .scene_grid import (
+    GROUPS_COLLECTION,
+    _find_layer_collection,
     collect_placed_voxels,
+    collect_voxels_from_object,
     configure_native_blender_environment,
+    create_native_block_group,
     ensure_block_mesh,
     ensure_build_collection,
     get_all_block_defs,
+    get_block_def,
     is_offsite_block_object,
+    is_offsite_exportable_object,
+    is_offsite_group_object,
     populate_imported_region,
     replace_block_object_type,
     spawn_block_object,
@@ -44,6 +58,24 @@ from .scene_grid import (
 def _snapped_cursor_grid(scene: bpy.types.Scene) -> tuple[int, int, int]:
     cur = scene.cursor.location
     return (round(cur.x), round(cur.y), round(cur.z))
+
+
+def _resolve_spawn_location(
+    scene: bpy.types.Scene,
+    base_xyz: tuple[int, int, int] | None = None,
+) -> tuple[int, int, int]:
+    bx, by, bz = _snapped_cursor_grid(scene) if base_xyz is None else base_xyz
+    off = scene.offsite.spawn_offset
+    return (int(bx) + int(off[0]), int(by) + int(off[1]), int(bz) + int(off[2]))
+
+
+def _ensure_solid_texture_shading(context: bpy.types.Context) -> None:
+    if context.screen is not None:
+        for area in context.screen.areas:
+            if area.type == "VIEW_3D":
+                for space in area.spaces:
+                    if space.type == "VIEW_3D" and space.shading.type == "SOLID":
+                        space.shading.color_type = "TEXTURE"
 
 
 class OFFSITE_OT_init_session(bpy.types.Operator):
@@ -72,51 +104,247 @@ class OFFSITE_OT_toggle_grid_snap(bpy.types.Operator):
         return {"FINISHED"}
 
 
-class OFFSITE_OT_palette_click(bpy.types.Operator):
-    bl_idname = "offsite.palette_click"
-    bl_label = "Use Bedrock Block"
-    bl_description = (
-        "Click to add this official-textured block at the 3D Cursor (native Shift+A workflow), "
-        "or Alt/Shift+Click (or Swap mode) to replace selected Offsite blocks"
-    )
+class OFFSITE_OT_select_block(bpy.types.Operator):
+    bl_idname = "offsite.select_block"
+    bl_label = "Select Bedrock Block"
+    bl_description = "Choose this official Bedrock block as the active block (does not spawn until you click Add Block)"
     bl_options = {"REGISTER", "UNDO"}
 
     block_id: StringProperty(name="Block ID")
-    force_replace: BoolProperty(name="Force Replace", default=False)
-    force_add: BoolProperty(name="Force Add", default=False)
 
-    def invoke(self, context: bpy.types.Context, event: bpy.types.Event):
-        self._modifier_replace = bool(event.alt or event.shift)
-        return self.execute(context)
+    def execute(self, context: bpy.types.Context):
+        settings = context.scene.offsite
+        bid = self.block_id.strip()
+        if bid:
+            settings.active_block_id = bid
+        _ensure_solid_texture_shading(context)
+        return {"FINISHED"}
+
+
+class OFFSITE_OT_spawn_block(bpy.types.Operator):
+    bl_idname = "offsite.spawn_block"
+    bl_label = "Add Block"
+    bl_description = "Spawn the active official-textured Bedrock block at the 3D Cursor plus Spawn Offset"
+    bl_options = {"REGISTER", "UNDO"}
+
+    block_id: StringProperty(name="Block ID", default="")
 
     def execute(self, context: bpy.types.Context):
         scene = context.scene
         settings = scene.offsite
         bid = self.block_id.strip() or settings.active_block_id
         settings.active_block_id = bid
+        _ensure_solid_texture_shading(context)
+        loc = _resolve_spawn_location(scene)
+        spawn_block_object(context, bid, location=loc, select=True)
+        self.report({"INFO"}, f"Added {bid} at {loc}. Use native G / R / Shift+D / Alt+D.")
+        return {"FINISHED"}
 
-        if context.screen is not None:
-            for area in context.screen.areas:
-                if area.type == "VIEW_3D":
-                    for space in area.spaces:
-                        if space.type == "VIEW_3D" and space.shading.type == "SOLID":
-                            space.shading.color_type = "TEXTURE"
+
+class OFFSITE_OT_reset_spawn_offset(bpy.types.Operator):
+    bl_idname = "offsite.reset_spawn_offset"
+    bl_label = "Reset Spawn Offset"
+    bl_description = "Reset the block spawn coordinate offset back to (0, 0, 0)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context):
+        context.scene.offsite.spawn_offset = (0, 0, 0)
+        return {"FINISHED"}
+
+
+class OFFSITE_OT_palette_page(bpy.types.Operator):
+    bl_idname = "offsite.palette_page"
+    bl_label = "Palette Page"
+    bl_description = "Navigate between pages of official Bedrock block icons"
+    bl_options = {"INTERNAL"}
+
+    delta: IntProperty(name="Delta", default=1)
+    max_page: IntProperty(name="Max Page", default=0)
+
+    def execute(self, context: bpy.types.Context):
+        settings = context.scene.offsite
+        new_page = max(0, min(int(self.max_page), int(settings.palette_page) + int(self.delta)))
+        settings.palette_page = new_page
+        return {"FINISHED"}
+
+
+class OFFSITE_OT_palette_click(bpy.types.Operator):
+    bl_idname = "offsite.palette_click"
+    bl_label = "Add Bedrock Block"
+    bl_description = "Spawn this official-textured Bedrock block at the 3D Cursor plus Spawn Offset (Shift+A menu)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    block_id: StringProperty(name="Block ID")
+    force_replace: BoolProperty(name="Force Replace", default=False)
+    force_add: BoolProperty(name="Force Add", default=True)
+
+    def execute(self, context: bpy.types.Context):
+        scene = context.scene
+        settings = scene.offsite
+        bid = self.block_id.strip() or settings.active_block_id
+        settings.active_block_id = bid
+        _ensure_solid_texture_shading(context)
 
         selected_blocks = [o for o in context.selected_objects if is_offsite_block_object(o)]
-        do_replace = (
-            self.force_replace
-            or (not self.force_add and (getattr(self, "_modifier_replace", False) or settings.click_action == "REPLACE"))
-        )
-
-        if do_replace and selected_blocks:
+        if self.force_replace and selected_blocks:
             for obj in selected_blocks:
                 replace_block_object_type(scene, obj, bid)
             self.report({"INFO"}, f"Swapped {len(selected_blocks)} block(s) to {bid}.")
             return {"FINISHED"}
 
-        loc = _snapped_cursor_grid(scene)
+        loc = _resolve_spawn_location(scene)
         spawn_block_object(context, bid, location=loc, select=True)
         self.report({"INFO"}, f"Added {bid} at {loc}. Use native G / R / Shift+D / Alt+D.")
+        return {"FINISHED"}
+
+
+class OFFSITE_OT_group_selected_blocks(bpy.types.Operator):
+    bl_idname = "offsite.group_selected_blocks"
+    bl_label = "Group Selected Blocks"
+    bl_description = (
+        "Group selected Offsite blocks into a native Blender Collection + Geometry Nodes Mesh object "
+        "so you can stack native Array, Mirror, Curve, or Lattice modifiers on the whole group"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context):
+        selected = [o for o in context.selected_objects if is_offsite_exportable_object(o)]
+        if not selected:
+            self.report({"WARNING"}, "Select one or more Offsite block objects to group.")
+            return {"CANCELLED"}
+        host = create_native_block_group(context, selected)
+        self.report(
+            {"INFO"},
+            f"Created native Block Group '{host.name}' from {len(selected)} block(s). "
+            "Add Array, Mirror, or other native modifiers in Blender's Modifiers tab.",
+        )
+        return {"FINISHED"}
+
+
+class OFFSITE_OT_toggle_edit_group(bpy.types.Operator):
+    bl_idname = "offsite.toggle_edit_group"
+    bl_label = "Toggle Edit Group Source"
+    bl_description = (
+        "Show or hide the native Blender Offsite_Groups source collection so you can edit individual blocks inside a Block Group"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context):
+        lc = _find_layer_collection(context.view_layer.layer_collection, GROUPS_COLLECTION)
+        if lc is None:
+            self.report({"WARNING"}, "No Offsite_Groups collection exists yet. Group blocks first.")
+            return {"CANCELLED"}
+        lc.exclude = not lc.exclude
+        if not lc.exclude:
+            active = context.active_object
+            if is_offsite_group_object(active):
+                sub_name = active.offsite_block.group_collection_name
+                sub_col = bpy.data.collections.get(sub_name)
+                if sub_col is not None and sub_col.objects:
+                    for o in list(context.selected_objects):
+                        o.select_set(False)
+                    for o in sub_col.objects:
+                        o.select_set(True)
+                    context.view_layer.objects.active = sub_col.objects[0]
+            self.report({"INFO"}, "Group source blocks unlocked at local origin (0,0,0). Click again when done editing.")
+        else:
+            self.report({"INFO"}, "Group source library hidden again; Block Group hosts are active.")
+        return {"FINISHED"}
+
+
+class OFFSITE_OT_ungroup_blocks(bpy.types.Operator):
+    bl_idname = "offsite.ungroup_blocks"
+    bl_label = "Ungroup / Bake Group"
+    bl_description = (
+        "Expand selected Block Group(s) (including active native Array/Mirror modifiers) "
+        "into individual selectable Offsite block objects"
+    )
+    bl_options = {"REGISTER", "UNDO"}
+
+    def execute(self, context: bpy.types.Context):
+        scene = context.scene
+        groups = [o for o in context.selected_objects if is_offsite_group_object(o)]
+        if not groups:
+            self.report({"WARNING"}, "Select one or more Offsite Block Group objects to ungroup.")
+            return {"CANCELLED"}
+
+        build_col = ensure_build_collection(scene)
+        spawned_objs: list[bpy.types.Object] = []
+        cols_to_check: set[str] = set()
+
+        for grp in groups:
+            voxels = collect_voxels_from_object(context, grp)
+            if grp.offsite_block.group_collection_name:
+                cols_to_check.add(grp.offsite_block.group_collection_name)
+            for v in voxels:
+                bdef = get_block_def(scene, v.block_id)
+                rot = bedrock_states_to_blender_euler(bdef.shape, bdef.state_schema, v.states)
+                obj = spawn_block_object(
+                    context,
+                    v.block_id,
+                    location=(v.bx, v.by, v.bz),
+                    rotation_euler=rot,
+                    waterlogged=v.waterlogged,
+                    raw_states=v.states,
+                    collection=build_col,
+                    select=False,
+                )
+                spawned_objs.append(obj)
+            bpy.data.objects.remove(grp, do_unlink=True)
+
+        # Clean up source collections no longer referenced by any remaining BlockGroup
+        still_used = {
+            o.offsite_block.group_collection_name
+            for o in scene.objects
+            if is_offsite_group_object(o) and o.offsite_block.group_collection_name
+        }
+        for cname in cols_to_check:
+            if cname in still_used:
+                continue
+            sub_col = bpy.data.collections.get(cname)
+            if sub_col is not None:
+                for member in list(sub_col.objects):
+                    bpy.data.objects.remove(member, do_unlink=True)
+                bpy.data.collections.remove(sub_col)
+
+        for o in list(context.selected_objects):
+            o.select_set(False)
+        for o in spawned_objs:
+            o.select_set(True)
+        if spawned_objs:
+            context.view_layer.objects.active = spawned_objs[0]
+
+        self.report({"INFO"}, f"Ungrouped/baked {len(groups)} group(s) into {len(spawned_objs)} individual block(s).")
+        return {"FINISHED"}
+
+
+class OFFSITE_OT_add_group_modifier(bpy.types.Operator):
+    bl_idname = "offsite.add_group_modifier"
+    bl_label = "Add Native Modifier"
+    bl_description = "Add a native Blender Array or Mirror modifier directly onto the active Block Group or Offsite block"
+    bl_options = {"REGISTER", "UNDO"}
+
+    modifier_type: StringProperty(name="Modifier Type", default="ARRAY")
+
+    def execute(self, context: bpy.types.Context):
+        obj = context.active_object
+        if not is_offsite_exportable_object(obj):
+            self.report({"WARNING"}, "Select an Offsite Block Group or block object first.")
+            return {"CANCELLED"}
+        mtype = self.modifier_type.upper()
+        if mtype == "ARRAY":
+            mod = obj.modifiers.new("Array", "ARRAY")
+            mod.count = 3
+            mod.use_relative_offset = True
+            mod.relative_offset_displace = (1.0, 0.0, 0.0)
+            mod.use_merge_vertices = False
+        elif mtype == "MIRROR":
+            mod = obj.modifiers.new("Mirror", "MIRROR")
+            mod.use_axis = (True, False, False)
+            mod.use_mirror_merge = False
+        else:
+            mod = obj.modifiers.new(mtype.title(), mtype)
+        self.report({"INFO"}, f"Added native Blender {mod.type} modifier to '{obj.name}'. Adjust settings in Modifiers tab.")
         return {"FINISHED"}
 
 
@@ -282,23 +510,25 @@ class OFFSITE_OT_voxelize_mesh(bpy.types.Operator):
         world_mat = eval_obj.matrix_world.copy()
         inv_mat = world_mat.inverted()
 
-        corners = [world_mat @ Vector(corner) for corner in eval_obj.bound_box]
-        min_x = math.floor(min(c.x for c in corners))
-        min_y = math.floor(min(c.y for c in corners))
-        min_z = math.floor(min(c.z for c in corners))
-        max_x = math.ceil(max(c.x for c in corners))
-        max_y = math.ceil(max(c.y for c in corners))
-        max_z = math.ceil(max(c.z for c in corners))
-
-        est_cells = (max_x - min_x + 1) * (max_y - min_y + 1) * (max_z - min_z + 1)
-        if est_cells > 25000:
-            self.report({"ERROR"}, f"Bounding volume ({est_cells} cells) exceeds 25,000-cell limit.")
-            return {"CANCELLED"}
-
         bvh = BVHTree.FromObject(eval_obj, depsgraph)
         eval_mesh = eval_obj.to_mesh()
         added = 0
         try:
+            if len(eval_mesh.vertices) > 0:
+                wverts = [world_mat @ v.co for v in eval_mesh.vertices]
+            else:
+                wverts = [world_mat @ Vector(corner) for corner in eval_obj.bound_box]
+
+            min_wx = min(v.x for v in wverts)
+            min_wy = min(v.y for v in wverts)
+            min_wz = min(v.z for v in wverts)
+            max_wx = max(v.x for v in wverts)
+            max_wy = max(v.y for v in wverts)
+            max_wz = max(v.z for v in wverts)
+
+            ox, oy, oz = (int(v) for v in settings.spawn_offset)
+            from_boundary = bool(settings.voxelize_from_boundary)
+
             mats = list(eval_mesh.materials)
             poly_mat_indices = [p.material_index for p in eval_mesh.polygons]
             mat_bid_cache: dict[int, str] = {}
@@ -317,42 +547,104 @@ class OFFSITE_OT_voxelize_mesh(bpy.types.Operator):
                 return mat_bid_cache[slot]
 
             fill_interior = bool(settings.voxelize_fill_interior)
-            shell_threshold = 0.72
             ray_dir_local = (inv_mat.to_3x3() @ Vector((1.0, 0.137, 0.071))).normalized()
 
-            for bx in range(min_x, max_x + 1):
-                for by in range(min_y, max_y + 1):
-                    for bz in range(min_z, max_z + 1):
-                        world_center = Vector((float(bx), float(by), float(bz)))
-                        local_center = inv_mat @ world_center
-                        nearest_loc, _normal, poly_idx, _dist = bvh.find_nearest(local_center)
-                        if nearest_loc is None:
-                            continue
-                        world_dist = ((world_mat @ nearest_loc) - world_center).length
-                        occupied = world_dist <= shell_threshold
-                        if not occupied and fill_interior:
-                            hits = 0
-                            probe = local_center.copy()
-                            for _ in range(32):
-                                h_loc, _h_norm, _h_idx, _h_dist = bvh.ray_cast(probe, ray_dir_local)
-                                if h_loc is None:
-                                    break
-                                hits += 1
-                                probe = h_loc + ray_dir_local * 1e-4
-                            occupied = (hits % 2) == 1
-                        if occupied:
-                            spawn_block_object(
-                                context,
-                                block_for_poly(poly_idx),
-                                location=(bx, by, bz),
-                                collection=vox_col,
-                                select=False,
+            def _is_inside_mesh(local_pt: Vector) -> bool:
+                hits = 0
+                probe = local_pt.copy()
+                for _ in range(32):
+                    h_loc, _h_norm, _h_idx, _h_dist = bvh.ray_cast(probe, ray_dir_local)
+                    if h_loc is None:
+                        break
+                    hits += 1
+                    probe = h_loc + ray_dir_local * 1e-4
+                return (hits % 2) == 1
+
+            if from_boundary:
+                span_x = max_wx - min_wx
+                span_y = max_wy - min_wy
+                span_z = max_wz - min_wz
+                nx = max(1, math.ceil(span_x - 1e-4))
+                ny = max(1, math.ceil(span_y - 1e-4))
+                nz = max(1, math.ceil(span_z - 1e-4))
+
+                est_cells = nx * ny * nz
+                if est_cells > 25000:
+                    self.report({"ERROR"}, f"Bounding volume ({est_cells} cells) exceeds 25,000-cell limit.")
+                    return {"CANCELLED"}
+
+                base_bx = math.floor(min_wx + 0.5 + 1e-5) + ox
+                base_by = math.floor(min_wy + 0.5 + 1e-5) + oy
+                base_bz = math.floor(min_wz + 0.5 + 1e-5) + oz
+
+                for ix in range(nx):
+                    cx = (0.5 * (min_wx + max_wx)) if (nx == 1 and span_x < 1.0) else (min_wx + ix + 0.5)
+                    for iy in range(ny):
+                        cy = (0.5 * (min_wy + max_wy)) if (ny == 1 and span_y < 1.0) else (min_wy + iy + 0.5)
+                        for iz in range(nz):
+                            cz = (0.5 * (min_wz + max_wz)) if (nz == 1 and span_z < 1.0) else (min_wz + iz + 0.5)
+                            world_center = Vector((cx, cy, cz))
+                            local_center = inv_mat @ world_center
+                            nearest_loc, _normal, poly_idx, _dist = bvh.find_nearest(local_center)
+                            if nearest_loc is None:
+                                continue
+                            nw = world_mat @ nearest_loc
+                            occupied = (
+                                abs(nw.x - cx) <= 0.5005
+                                and abs(nw.y - cy) <= 0.5005
+                                and abs(nw.z - cz) <= 0.5005
                             )
-                            added += 1
+                            if not occupied and fill_interior:
+                                occupied = _is_inside_mesh(local_center)
+                            if occupied:
+                                spawn_block_object(
+                                    context,
+                                    block_for_poly(poly_idx),
+                                    location=(base_bx + ix, base_by + iy, base_bz + iz),
+                                    collection=vox_col,
+                                    select=False,
+                                )
+                                added += 1
+            else:
+                min_x = math.floor(min_wx)
+                min_y = math.floor(min_wy)
+                min_z = math.floor(min_wz)
+                max_x = math.ceil(max_wx)
+                max_y = math.ceil(max_wy)
+                max_z = math.ceil(max_wz)
+
+                est_cells = (max_x - min_x + 1) * (max_y - min_y + 1) * (max_z - min_z + 1)
+                if est_cells > 25000:
+                    self.report({"ERROR"}, f"Bounding volume ({est_cells} cells) exceeds 25,000-cell limit.")
+                    return {"CANCELLED"}
+
+                shell_threshold = 0.72
+                for bx in range(min_x, max_x + 1):
+                    for by in range(min_y, max_y + 1):
+                        for bz in range(min_z, max_z + 1):
+                            world_center = Vector((float(bx), float(by), float(bz)))
+                            local_center = inv_mat @ world_center
+                            nearest_loc, _normal, poly_idx, _dist = bvh.find_nearest(local_center)
+                            if nearest_loc is None:
+                                continue
+                            world_dist = ((world_mat @ nearest_loc) - world_center).length
+                            occupied = world_dist <= shell_threshold
+                            if not occupied and fill_interior:
+                                occupied = _is_inside_mesh(local_center)
+                            if occupied:
+                                spawn_block_object(
+                                    context,
+                                    block_for_poly(poly_idx),
+                                    location=(bx + ox, by + oy, bz + oz),
+                                    collection=vox_col,
+                                    select=False,
+                                )
+                                added += 1
         finally:
             eval_obj.to_mesh_clear()
 
-        self.report({"INFO"}, f"Voxelized '{source_obj.name}' into {added} selectable Bedrock block object(s).")
+        mode_lbl = "boundary-aligned" if settings.voxelize_from_boundary else "center-grid"
+        self.report({"INFO"}, f"Voxelized '{source_obj.name}' ({mode_lbl}) into {added} selectable Bedrock block(s).")
         return {"FINISHED"}
 
 
@@ -445,9 +737,17 @@ class OFFSITE_OT_load_sample_pavilion(bpy.types.Operator):
         put(6, 0, 3, "minecraft:lantern", "LANTERN", half=1)
         put(4, 4, 6, "minecraft:lantern", "LANTERN", half=1)
 
+        ox, oy, oz = (int(v) for v in scene.offsite.spawn_offset)
         for (x, y, z), (bid, shape, facing, half, axis) in sorted(spec.items()):
             rot = compute_instance_euler(shape, facing=facing, vertical_half=half, pillar_axis=axis)
-            spawn_block_object(context, bid, location=(x, y, z), rotation_euler=rot, collection=build_col, select=False)
+            spawn_block_object(
+                context,
+                bid,
+                location=(x + ox, y + oy, z + oz),
+                rotation_euler=rot,
+                collection=build_col,
+                select=False,
+            )
 
         scene.offsite.has_imported_region = False
         scene.offsite.replace_imported_region = False
@@ -466,12 +766,18 @@ class OFFSITE_OT_clear_build(bpy.types.Operator):
     def execute(self, context: bpy.types.Context):
         removed = 0
         for obj in list(context.scene.objects):
-            if is_offsite_block_object(obj):
+            if is_offsite_exportable_object(obj):
                 bpy.data.objects.remove(obj, do_unlink=True)
                 removed += 1
+        groups_root = bpy.data.collections.get(GROUPS_COLLECTION)
+        if groups_root is not None:
+            for sub in list(groups_root.children):
+                for member in list(sub.objects):
+                    bpy.data.objects.remove(member, do_unlink=True)
+                bpy.data.collections.remove(sub)
         context.scene.offsite.has_imported_region = False
         context.scene.offsite.replace_imported_region = False
-        self.report({"INFO"}, f"Cleared {removed} Offsite block object(s).")
+        self.report({"INFO"}, f"Cleared {removed} Offsite block/group object(s).")
         return {"FINISHED"}
 
 
@@ -827,9 +1133,17 @@ class OFFSITE_OT_export_mcpack(bpy.types.Operator, ExportHelper):
 CLASSES = (
     OFFSITE_OT_init_session,
     OFFSITE_OT_toggle_grid_snap,
+    OFFSITE_OT_select_block,
+    OFFSITE_OT_spawn_block,
+    OFFSITE_OT_reset_spawn_offset,
+    OFFSITE_OT_palette_page,
     OFFSITE_OT_palette_click,
     OFFSITE_OT_replace_selected,
     OFFSITE_OT_snap_selected,
+    OFFSITE_OT_group_selected_blocks,
+    OFFSITE_OT_toggle_edit_group,
+    OFFSITE_OT_ungroup_blocks,
+    OFFSITE_OT_add_group_modifier,
     OFFSITE_OT_add_custom_block,
     OFFSITE_OT_fill_box,
     OFFSITE_OT_voxelize_mesh,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import math
+import zlib
 
 import bmesh
 import bpy
@@ -27,7 +28,16 @@ from .mcstructure import PlacedVoxel
 from .nbt_le import TagCompound, dumps_nbt_le, loads_nbt_le
 
 BUILD_COLLECTION = "Offsite_Build"
+GROUPS_COLLECTION = "Offsite_Groups"
 COMPASS_OBJECT_NAME = "Offsite_Compass"
+ATTR_BLOCK_ID = "offsite_bid"
+ATTR_VERT_IDX = "offsite_vid"
+ATTR_WATERLOGGED = "offsite_wl"
+
+
+def block_id_hash(block_id: str) -> int:
+    """Deterministic 31-bit positive integer ID for a Bedrock block_id (0 collisions across official Bedrock blocks)."""
+    return zlib.crc32(block_id.encode("utf-8")) & 0x7FFFFFFF
 
 
 def encode_nbt_b64(comp: TagCompound | None) -> str:
@@ -75,13 +85,58 @@ def get_block_def(scene: bpy.types.Scene, block_id: str) -> BlockDef:
     return CATALOG[0]
 
 
+def is_offsite_group_object(obj: bpy.types.Object | None) -> bool:
+    if obj is None or obj.type != "MESH":
+        return False
+    props = getattr(obj, "offsite_block", None)
+    return bool(props is not None and props.is_offsite_group)
+
+
 def is_offsite_block_object(obj: bpy.types.Object | None) -> bool:
     if obj is None or obj.type != "MESH":
         return False
     props = getattr(obj, "offsite_block", None)
+    if props is not None and props.is_offsite_group:
+        return False
     if props is not None and props.is_offsite_block and props.block_id:
         return True
     return bool(obj.get("offsite_block_id"))
+
+
+def is_offsite_exportable_object(obj: bpy.types.Object | None) -> bool:
+    return is_offsite_block_object(obj) or is_offsite_group_object(obj)
+
+
+def _find_layer_collection(layer_col: bpy.types.LayerCollection, name: str) -> bpy.types.LayerCollection | None:
+    if layer_col.collection.name == name:
+        return layer_col
+    for child in layer_col.children:
+        found = _find_layer_collection(child, name)
+        if found is not None:
+            return found
+    return None
+
+
+def ensure_groups_collection(scene: bpy.types.Scene, view_layer: bpy.types.ViewLayer | None = None) -> bpy.types.Collection:
+    """Ensure the native Blender Offsite_Groups library collection exists and is excluded from double-rendering."""
+    col = bpy.data.collections.get(GROUPS_COLLECTION)
+    if col is None:
+        col = bpy.data.collections.new(GROUPS_COLLECTION)
+    if col.name not in scene.collection.children:
+        scene.collection.children.link(col)
+    if view_layer is not None:
+        lc = _find_layer_collection(view_layer.layer_collection, GROUPS_COLLECTION)
+        if lc is not None:
+            lc.exclude = True
+    return col
+
+
+def _is_object_in_groups_library(obj: bpy.types.Object) -> bool:
+    groups_root = bpy.data.collections.get(GROUPS_COLLECTION)
+    if groups_root is None:
+        return False
+    group_cols = {groups_root, *groups_root.children_recursive}
+    return any(col in group_cols for col in obj.users_collection)
 
 
 def get_object_block_id(obj: bpy.types.Object) -> str:
@@ -260,12 +315,46 @@ def _add_uv_box(
                 loop[uv_layer].uv = (u, v)
 
 
-def ensure_block_mesh(scene: bpy.types.Scene, block_id: str, rebuild: bool = False) -> bpy.types.Mesh:
+def _stamp_offsite_mesh_attributes(mesh: bpy.types.Mesh, block_id: str, waterlogged: bool = False) -> None:
+    """Stamp native Blender POINT INT attributes so block identity & vertices survive Ctrl+J, Geometry Nodes, Array & Mirror."""
+    n_verts = len(mesh.vertices)
+    if n_verts == 0:
+        return
+    bid_h = block_id_hash(block_id)
+    wl_val = 1 if waterlogged else 0
+
+    for attr_name in (ATTR_BLOCK_ID, ATTR_VERT_IDX, ATTR_WATERLOGGED):
+        existing_attr = mesh.attributes.get(attr_name)
+        if existing_attr is not None:
+            mesh.attributes.remove(existing_attr)
+
+    a_bid = mesh.attributes.new(ATTR_BLOCK_ID, "INT", "POINT")
+    a_vid = mesh.attributes.new(ATTR_VERT_IDX, "INT", "POINT")
+    a_wl = mesh.attributes.new(ATTR_WATERLOGGED, "INT", "POINT")
+    a_bid.data.foreach_set("value", [bid_h] * n_verts)
+    a_vid.data.foreach_set("value", list(range(n_verts)))
+    a_wl.data.foreach_set("value", [wl_val] * n_verts)
+
+
+def ensure_block_mesh(
+    scene: bpy.types.Scene,
+    block_id: str,
+    rebuild: bool = False,
+    waterlogged: bool = False,
+) -> bpy.types.Mesh:
     """Get or build the shared official-textured Mesh datablock for a Bedrock block_id."""
     bdef = get_block_def(scene, block_id)
-    mesh_name = f"OffsiteMesh_{sanitize_slug(bdef.block_id)}"
+    wl_suffix = "_wl" if waterlogged else ""
+    mesh_name = f"OffsiteMesh_{sanitize_slug(bdef.block_id)}{wl_suffix}"
     existing = bpy.data.meshes.get(mesh_name)
-    if existing is not None and not rebuild and len(existing.vertices) > 0 and len(existing.materials) > 0:
+    if (
+        existing is not None
+        and not rebuild
+        and len(existing.vertices) > 0
+        and len(existing.materials) > 0
+        and ATTR_BLOCK_ID in existing.attributes
+        and ATTR_VERT_IDX in existing.attributes
+    ):
         return existing
 
     if bdef.category == "CUSTOM" and not texture_path_for_key(bdef.textures.top).is_file():
@@ -313,6 +402,20 @@ def ensure_block_mesh(scene: bpy.types.Scene, block_id: str, rebuild: bool = Fal
         _add_uv_box(bm, uv_layer, (-0.125, -0.125, -0.5), (0.125, 0.125, 0.5), face_mats)
         _add_uv_box(bm, uv_layer, (-0.5, -0.0625, 0.1875), (0.5, 0.0625, 0.375), face_mats)
         _add_uv_box(bm, uv_layer, (-0.5, -0.0625, -0.25), (0.5, 0.0625, -0.0625), face_mats)
+    elif shape == "WALL":
+        _add_uv_box(bm, uv_layer, (-0.25, -0.25, -0.5), (0.25, 0.25, 0.5), face_mats)
+        _add_uv_box(bm, uv_layer, (-0.5, -0.1875, -0.5), (0.5, 0.1875, 0.375), face_mats)
+    elif shape == "FENCE_GATE":
+        _add_uv_box(bm, uv_layer, (-0.5, -0.0625, -0.1875), (-0.375, 0.0625, 0.5), face_mats)
+        _add_uv_box(bm, uv_layer, (0.375, -0.0625, -0.1875), (0.5, 0.0625, 0.5), face_mats)
+        _add_uv_box(bm, uv_layer, (-0.375, -0.0625, -0.125), (0.375, 0.0625, 0.4375), face_mats)
+    elif shape == "TRAPDOOR":
+        _add_uv_box(bm, uv_layer, (-0.5, -0.5, -0.5), (0.5, 0.5, -0.3125), face_mats)
+    elif shape == "CHAIN":
+        _add_uv_box(bm, uv_layer, (-0.09375, -0.09375, -0.5), (0.09375, 0.09375, 0.5), face_mats)
+    elif shape == "ROD":
+        _add_uv_box(bm, uv_layer, (-0.25, -0.25, -0.5), (0.25, 0.25, -0.375), face_mats)
+        _add_uv_box(bm, uv_layer, (-0.0625, -0.0625, -0.375), (0.0625, 0.0625, 0.5), face_mats)
     elif shape == "LANTERN":
         body_uv = {
             "north": (0.0 / 16.0, 7.0 / 16.0, 6.0 / 16.0, 14.0 / 16.0),
@@ -353,8 +456,65 @@ def ensure_block_mesh(scene: bpy.types.Scene, block_id: str, rebuild: bool = Fal
     bm.normal_update()
     bm.to_mesh(mesh)
     bm.free()
+    _stamp_offsite_mesh_attributes(mesh, bdef.block_id, waterlogged=waterlogged)
+    mesh["offsite_canonical_verts"] = len(mesh.vertices)
     mesh.update()
     return mesh
+
+
+_CANONICAL_SHAPE_GEOM_CACHE: dict[str, tuple[int, list[Vector], Vector, tuple | None]] = {}
+
+
+def _get_canonical_shape_geom(shape: str) -> tuple[int, list[Vector], Vector, tuple | None]:
+    """Return immutable canonical (n_verts, pts, mid, basis) for a block shape, immune to user Ctrl+J mesh joins."""
+    cached = _CANONICAL_SHAPE_GEOM_CACHE.get(shape)
+    if cached is not None:
+        return cached
+    bm = bmesh.new()
+    uv_layer = bm.loops.layers.uv.new("UVMap")
+    dummy_mats = {k: 0 for k in ("top", "bottom", "north", "south", "east", "west")}
+    if shape == "SLAB":
+        _add_uv_box(bm, uv_layer, (-0.5, -0.5, -0.5), (0.5, 0.5, 0.0), dummy_mats)
+    elif shape == "STAIR":
+        _add_uv_box(bm, uv_layer, (-0.5, -0.5, -0.5), (0.5, 0.5, 0.0), dummy_mats)
+        _add_uv_box(bm, uv_layer, (-0.5, 0.0, 0.0), (0.5, 0.5, 0.5), dummy_mats)
+    elif shape == "PANE":
+        _add_uv_box(bm, uv_layer, (-0.5, -0.0625, -0.5), (0.5, 0.0625, 0.5), dummy_mats)
+    elif shape == "FENCE":
+        _add_uv_box(bm, uv_layer, (-0.125, -0.125, -0.5), (0.125, 0.125, 0.5), dummy_mats)
+        _add_uv_box(bm, uv_layer, (-0.5, -0.0625, 0.1875), (0.5, 0.0625, 0.375), dummy_mats)
+        _add_uv_box(bm, uv_layer, (-0.5, -0.0625, -0.25), (0.5, 0.0625, -0.0625), dummy_mats)
+    elif shape == "WALL":
+        _add_uv_box(bm, uv_layer, (-0.25, -0.25, -0.5), (0.25, 0.25, 0.5), dummy_mats)
+        _add_uv_box(bm, uv_layer, (-0.5, -0.1875, -0.5), (0.5, 0.1875, 0.375), dummy_mats)
+    elif shape == "FENCE_GATE":
+        _add_uv_box(bm, uv_layer, (-0.5, -0.0625, -0.1875), (-0.375, 0.0625, 0.5), dummy_mats)
+        _add_uv_box(bm, uv_layer, (0.375, -0.0625, -0.1875), (0.5, 0.0625, 0.5), dummy_mats)
+        _add_uv_box(bm, uv_layer, (-0.375, -0.0625, -0.125), (0.375, 0.0625, 0.4375), dummy_mats)
+    elif shape == "TRAPDOOR":
+        _add_uv_box(bm, uv_layer, (-0.5, -0.5, -0.5), (0.5, 0.5, -0.3125), dummy_mats)
+    elif shape == "CHAIN":
+        _add_uv_box(bm, uv_layer, (-0.09375, -0.09375, -0.5), (0.09375, 0.09375, 0.5), dummy_mats)
+    elif shape == "ROD":
+        _add_uv_box(bm, uv_layer, (-0.25, -0.25, -0.5), (0.25, 0.25, -0.375), dummy_mats)
+        _add_uv_box(bm, uv_layer, (-0.0625, -0.0625, -0.375), (0.0625, 0.0625, 0.5), dummy_mats)
+    elif shape == "LANTERN":
+        _add_uv_box(bm, uv_layer, (-0.1875, -0.1875, -0.50), (0.1875, 0.1875, -0.0625), dummy_mats)
+        _add_uv_box(bm, uv_layer, (-0.125, -0.125, -0.0625), (0.125, 0.125, 0.0625), dummy_mats)
+        _add_uv_box(bm, uv_layer, (-0.0625, -0.0625, 0.0625), (0.0625, 0.0625, 0.25), dummy_mats)
+    elif shape == "TORCH":
+        _add_uv_box(bm, uv_layer, (-0.0625, -0.0625, -0.50), (0.0625, 0.0625, 0.125), dummy_mats)
+    else:
+        _add_uv_box(bm, uv_layer, (-0.5, -0.5, -0.5), (0.5, 0.5, 0.5), dummy_mats)
+
+    pts = [v.co.copy() for v in bm.verts]
+    bm.free()
+    bmin = Vector((min(p.x for p in pts), min(p.y for p in pts), min(p.z for p in pts)))
+    bmax = Vector((max(p.x for p in pts), max(p.y for p in pts), max(p.z for p in pts)))
+    bmid = (bmin + bmax) * 0.5
+    res = (len(pts), pts, bmid, _find_basis_vertex_indices(pts, bmid))
+    _CANONICAL_SHAPE_GEOM_CACHE[shape] = res
+    return res
 
 
 def ensure_compass(scene: bpy.types.Scene) -> bpy.types.Object:
@@ -426,7 +586,7 @@ def spawn_block_object(
 ) -> bpy.types.Object:
     """Spawn a real, selectable native Blender block object sharing the official-textured block mesh."""
     scene = context.scene
-    mesh = ensure_block_mesh(scene, block_id)
+    mesh = ensure_block_mesh(scene, block_id, waterlogged=bool(waterlogged))
     short = block_id.split(":", 1)[-1]
     obj = bpy.data.objects.new(short, mesh)
     obj.location = (float(location[0]), float(location[1]), float(location[2]))
@@ -434,6 +594,7 @@ def spawn_block_object(
 
     props = obj.offsite_block
     props.is_offsite_block = True
+    props.is_offsite_group = False
     props.block_id = block_id
     props.waterlogged = bool(waterlogged)
     props.raw_states_b64 = encode_nbt_b64(raw_states)
@@ -457,7 +618,8 @@ def spawn_block_object(
 def replace_block_object_type(scene: bpy.types.Scene, obj: bpy.types.Object, new_block_id: str) -> None:
     """Swap an existing Offsite block object's mesh & block_id while preserving transforms & clearing stale NBT."""
     old_id = get_object_block_id(obj)
-    mesh = ensure_block_mesh(scene, new_block_id)
+    wl = get_object_waterlogged(obj)
+    mesh = ensure_block_mesh(scene, new_block_id, waterlogged=wl)
     obj.data = mesh
     props = obj.offsite_block
     props.is_offsite_block = True
@@ -470,7 +632,15 @@ def replace_block_object_type(scene: bpy.types.Scene, obj: bpy.types.Object, new
 
 
 def count_offsite_blocks(scene: bpy.types.Scene) -> int:
-    return sum(1 for obj in scene.objects if is_offsite_block_object(obj))
+    return sum(
+        1
+        for obj in scene.objects
+        if is_offsite_block_object(obj) and not _is_object_in_groups_library(obj)
+    )
+
+
+def count_offsite_groups(scene: bpy.types.Scene) -> int:
+    return sum(1 for obj in scene.objects if is_offsite_group_object(obj))
 
 
 def count_preserved_containers(scene: bpy.types.Scene) -> int:
@@ -479,6 +649,77 @@ def count_preserved_containers(scene: bpy.types.Scene) -> int:
         for obj in scene.objects
         if is_offsite_block_object(obj) and bool(obj.offsite_block.block_entity_b64)
     )
+
+
+def create_native_block_group(
+    context: bpy.types.Context,
+    members: list[bpy.types.Object],
+    group_name: str = "BlockGroup",
+) -> bpy.types.Object:
+    """Group Offsite block objects into a native Blender Collection + Geometry Nodes host Mesh supporting Array/Mirror/etc."""
+    scene = context.scene
+    build_col = ensure_build_collection(scene)
+    groups_root = ensure_groups_collection(scene, context.view_layer)
+
+    # Create unique sub-collection for group source members
+    idx = 1
+    while bpy.data.collections.get(f"OffsiteGroup_{idx:02d}") is not None:
+        idx += 1
+    sub_col_name = f"OffsiteGroup_{idx:02d}"
+    sub_col = bpy.data.collections.new(sub_col_name)
+    groups_root.children.link(sub_col)
+
+    # Anchor group origin at the integer min corner of all members so G/R/Array/Mirror act around the group itself
+    min_x = min(round(o.location.x) for o in members)
+    min_y = min(round(o.location.y) for o in members)
+    min_z = min(round(o.location.z) for o in members)
+    pivot = Vector((float(min_x), float(min_y), float(min_z)))
+
+    for obj in members:
+        # Ensure up-to-date tagged mesh before moving into the group collection
+        if is_offsite_block_object(obj) and obj.data is not None and ATTR_BLOCK_ID not in obj.data.attributes:
+            obj.data = ensure_block_mesh(scene, get_object_block_id(obj), waterlogged=get_object_waterlogged(obj))
+        obj.location = obj.location - pivot
+        for col in list(obj.users_collection):
+            col.objects.unlink(obj)
+        sub_col.objects.link(obj)
+
+    # Ensure Offsite_Groups stays excluded in view_layer so source members don't double-render
+    lc = _find_layer_collection(context.view_layer.layer_collection, GROUPS_COLLECTION)
+    if lc is not None:
+        lc.exclude = True
+
+    host_mesh = bpy.data.meshes.new(f"{group_name}_{idx:02d}_Mesh")
+    host = bpy.data.objects.new(f"{group_name}_{idx:02d}", host_mesh)
+    host.location = pivot
+    host.offsite_block.is_offsite_block = False
+    host.offsite_block.is_offsite_group = True
+    host.offsite_block.group_collection_name = sub_col.name
+    build_col.objects.link(host)
+
+    # Native Geometry Nodes modifier: Collection Info (ORIGINAL) -> Realize Instances -> Group Output
+    gn_mod = host.modifiers.new("OffsiteGroupSource", "NODES")
+    ng = bpy.data.node_groups.new(f"OffsiteGroupTree_{idx:02d}", "GeometryNodeTree")
+    ng.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    n_col = ng.nodes.new("GeometryNodeCollectionInfo")
+    n_col.location = (-240, 0)
+    n_col.inputs["Collection"].default_value = sub_col
+    n_col.inputs["Separate Children"].default_value = True
+    n_col.inputs["Reset Children"].default_value = False
+    n_col.transform_space = "ORIGINAL"
+    n_real = ng.nodes.new("GeometryNodeRealizeInstances")
+    n_real.location = (0, 0)
+    n_out = ng.nodes.new("NodeGroupOutput")
+    n_out.location = (220, 0)
+    ng.links.new(n_col.outputs["Instances"], n_real.inputs["Geometry"])
+    ng.links.new(n_real.outputs["Geometry"], n_out.inputs["Geometry"])
+    gn_mod.node_group = ng
+
+    for other in list(context.selected_objects):
+        other.select_set(False)
+    host.select_set(True)
+    context.view_layer.objects.active = host
+    return host
 
 
 def _deterministic_color_for_id(block_id: str) -> tuple[float, float, float]:
@@ -492,14 +733,28 @@ def _infer_shape_and_schema(block_id: str, states: TagCompound) -> tuple[str, st
         return "STAIR", "STAIR"
     if short.endswith("_slab") or "minecraft:vertical_half" in states:
         return "SLAB", "SLAB"
+    if short.endswith("_wall") or "wall_post_bit" in states:
+        return "WALL", "WALL"
+    if "trapdoor" in short:
+        return "TRAPDOOR", "TRAPDOOR"
+    if "fence_gate" in short:
+        return "FENCE_GATE", "FENCE_GATE"
+    if short.endswith("_chain"):
+        return "CHAIN", "PILLAR"
     if "pillar_axis" in states:
         return "PILLAR", "PILLAR"
-    if short.endswith("_pane"):
+    if short.endswith("_pane") or short.endswith("_bars"):
         return "PANE", "NONE"
-    if short.endswith("_fence") or short.endswith("_wall"):
+    if short.endswith("_fence"):
         return "FENCE", "NONE"
     if "hanging" in states:
         return "LANTERN", "LANTERN"
+    if short.endswith("_glazed_terracotta"):
+        return "CUBE", "GLAZED"
+    if short in ("end_rod", "lightning_rod"):
+        return "ROD", "FACING6"
+    if "copper_bulb" in short:
+        return "CUBE", "BULB"
     if "minecraft:cardinal_direction" in states:
         return "CUBE", "CARDINAL"
     return "CUBE", "NONE"
@@ -639,6 +894,34 @@ def extract_orientation_from_matrix(
         world_front = rot3 @ Vector((0.0, -1.0, 0.0))
         facing = _horizontal_facing_from_vec(world_front)
         six_dir = _six_dir_from_vec(world_front)
+    elif state_schema == "GLAZED":
+        world_front = rot3 @ Vector((0.0, -1.0, 0.0))
+        facing = _horizontal_facing_from_vec(world_front)
+        six_dir = {0: 2, 1: 5, 2: 3, 3: 4}[facing]
+    elif state_schema == "WALL":
+        # Local wall wings run along local X; if rotated 90 deg so local X points North/South -> facing=1
+        world_x = rot3 @ Vector((1.0, 0.0, 0.0))
+        facing = 1 if abs(world_x.y) > abs(world_x.x) else 0
+    elif state_schema == "FENCE_GATE":
+        world_front = rot3 @ Vector((0.0, 1.0, 0.0))
+        facing = _horizontal_facing_from_vec(world_front)
+    elif state_schema == "TRAPDOOR":
+        world_up = rot3 @ Vector((0.0, 0.0, 1.0))
+        if abs(world_up.z) >= 0.5:
+            # Closed flat on bottom (world_up.z > 0) or top (world_up.z < 0)
+            six_dir = 0
+            vertical_half = 1 if world_up.z < 0.0 else 0
+            world_back = rot3 @ Vector((0.0, 1.0, 0.0))
+            facing = _horizontal_facing_from_vec(world_back)
+        else:
+            # Standing vertical open shutter facing world_up horizontal normal
+            six_dir = 1
+            vertical_half = 0
+            facing = _horizontal_facing_from_vec(world_up)
+    elif state_schema == "FACING6":
+        world_tip = rot3 @ Vector((0.0, 0.0, 1.0))
+        six_dir = _six_dir_from_vec(world_tip)
+        facing = _horizontal_facing_from_vec(world_tip)
     elif state_schema == "BARREL":
         world_lid = rot3 @ Vector((0.0, 0.0, 1.0))
         six_dir = _six_dir_from_vec(world_lid)
@@ -711,46 +994,150 @@ def _find_basis_vertex_indices(base_verts: list[Vector], base_mid: Vector) -> tu
     return None
 
 
-def collect_placed_voxels(context: bpy.types.Context) -> list[PlacedVoxel]:
-    """Read all Offsite block objects (including Array/Mirror modifiers & preserved BlockEntities)."""
+def _collect_voxels_from_single_object(
+    context: bpy.types.Context,
+    obj: bpy.types.Object,
+    hash_to_bdef: dict[int, BlockDef],
+    base_geom_cache: dict[str, tuple[int, list[Vector], Vector, tuple | None]],
+) -> list[PlacedVoxel]:
+    """Evaluate a single Offsite block, Ctrl+J multi-block mesh, or BlockGroup object (with all native modifiers)."""
     scene = context.scene
-    depsgraph = context.evaluated_depsgraph_get()
-    placed: list[PlacedVoxel] = []
+    is_group = is_offsite_group_object(obj)
+    block_id = "" if is_group else get_object_block_id(obj)
+    bdef_obj = None if is_group else get_block_def(scene, block_id)
+    waterlogged_obj = False if is_group else get_object_waterlogged(obj)
+    block_entity = None if is_group else decode_nbt_b64(obj.offsite_block.block_entity_b64)
 
-    for obj in scene.objects:
-        if not is_offsite_block_object(obj) or obj.hide_viewport:
-            continue
+    def get_base_geom(bid: str) -> tuple[int, list[Vector], Vector, tuple | None]:
+        cached = base_geom_cache.get(bid)
+        if cached is not None:
+            return cached
+        bdef = get_block_def(scene, bid)
+        res = _get_canonical_shape_geom(bdef.shape)
+        base_geom_cache[bid] = res
+        return res
 
-        block_id = get_object_block_id(obj)
-        bdef = get_block_def(scene, block_id)
-        waterlogged = get_object_waterlogged(obj)
-        block_entity = decode_nbt_b64(obj.offsite_block.block_entity_b64)
-
-        eval_obj = obj.evaluated_get(depsgraph)
-        world_mat = eval_obj.matrix_world.copy()
-        base_mesh = obj.data
-        n_base = len(base_mesh.vertices)
-
-        if not obj.modifiers or n_base == 0:
+    # Fast path: ordinary single Offsite block with zero modifiers and single-block mesh
+    base_mesh = obj.data
+    if not is_group and not obj.modifiers and base_mesh is not None:
+        n_base_expected, _, _, _ = get_base_geom(block_id)
+        if len(base_mesh.vertices) == n_base_expected:
+            depsgraph = context.evaluated_depsgraph_get()
+            eval_obj = obj.evaluated_get(depsgraph)
+            world_mat = eval_obj.matrix_world.copy()
             t = world_mat.translation
             bx, by, bz = round(t.x), round(t.y), round(t.z)
-            states = _resolve_states_for_object(obj, bdef, world_mat.to_3x3())
-            placed.append(
-                PlacedVoxel(bx, by, bz, block_id, states, waterlogged=waterlogged, block_entity=block_entity)
-            )
-            continue
+            states = _resolve_states_for_object(obj, bdef_obj, world_mat.to_3x3())
+            return [PlacedVoxel(bx, by, bz, block_id, states, waterlogged=waterlogged_obj, block_entity=block_entity)]
 
+    # Temporarily disable Mirror/Array vertex welding so every block instance keeps its full canonical vertex stride
+    saved_merge_flags: list[tuple[bpy.types.Modifier, str, bool]] = []
+    for mod in obj.modifiers:
+        if mod.type == "MIRROR" and getattr(mod, "use_mirror_merge", False):
+            saved_merge_flags.append((mod, "use_mirror_merge", True))
+            mod.use_mirror_merge = False
+        elif mod.type == "ARRAY" and getattr(mod, "use_merge_vertices", False):
+            saved_merge_flags.append((mod, "use_merge_vertices", True))
+            mod.use_merge_vertices = False
+
+    out: list[PlacedVoxel] = []
+    try:
+        depsgraph = context.evaluated_depsgraph_get()
+        eval_obj = obj.evaluated_get(depsgraph)
+        world_mat = eval_obj.matrix_world.copy()
         eval_mesh = eval_obj.to_mesh()
         try:
             n_eval = len(eval_mesh.vertices)
-            if n_eval == n_base or n_eval == 0 or (n_eval % n_base != 0):
+            if n_eval == 0:
+                return out
+
+            attr_bid = eval_mesh.attributes.get(ATTR_BLOCK_ID)
+            attr_vid = eval_mesh.attributes.get(ATTR_VERT_IDX)
+            attr_wl = eval_mesh.attributes.get(ATTR_WATERLOGGED)
+
+            if attr_bid is not None and attr_vid is not None and len(attr_bid.data) == n_eval and len(attr_vid.data) == n_eval:
+                bid_vals = [0] * n_eval
+                vid_vals = [0] * n_eval
+                attr_bid.data.foreach_get("value", bid_vals)
+                attr_vid.data.foreach_get("value", vid_vals)
+                wl_vals = [0] * n_eval
+                if attr_wl is not None and len(attr_wl.data) == n_eval:
+                    attr_wl.data.foreach_get("value", wl_vals)
+
+                cursor = 0
+                emitted_idx = 0
+                while cursor < n_eval:
+                    if vid_vals[cursor] != 0:
+                        cursor += 1
+                        continue
+                    bid_h = bid_vals[cursor]
+                    bdef = hash_to_bdef.get(bid_h)
+                    if bdef is None:
+                        cursor += 1
+                        continue
+                    n_base, _base_pts, base_mid, basis = get_base_geom(bdef.block_id)
+                    if (
+                        n_base <= 0
+                        or cursor + n_base > n_eval
+                        or vid_vals[cursor + n_base - 1] != n_base - 1
+                        or bid_vals[cursor + n_base - 1] != bid_h
+                    ):
+                        cursor += 1
+                        continue
+
+                    wpts = [world_mat @ eval_mesh.vertices[cursor + i].co for i in range(n_base)]
+                    cmin = Vector((min(p.x for p in wpts), min(p.y for p in wpts), min(p.z for p in wpts)))
+                    cmax = Vector((max(p.x for p in wpts), max(p.y for p in wpts), max(p.z for p in wpts)))
+                    chunk_mid = (cmin + cmax) * 0.5
+
+                    if basis is not None:
+                        i0, i1, i2, b_inv = basis
+                        w_mat = Matrix((wpts[i0] - chunk_mid, wpts[i1] - chunk_mid, wpts[i2] - chunk_mid)).transposed()
+                        chunk_rot3 = w_mat @ b_inv
+                    else:
+                        chunk_rot3 = world_mat.to_3x3()
+
+                    cell_center = chunk_mid - (chunk_rot3 @ base_mid)
+                    bx, by, bz = round(cell_center.x), round(cell_center.y), round(cell_center.z)
+                    wl = bool(wl_vals[cursor]) if attr_wl is not None else waterlogged_obj
+
+                    if not is_group and bdef.block_id == block_id:
+                        states = _resolve_states_for_object(
+                            obj, bdef, chunk_rot3, force_update_orientation=(emitted_idx > 0)
+                        )
+                        be_payload = block_entity
+                    else:
+                        facing, half, axis, six_dir = extract_orientation_from_matrix(
+                            bdef.shape, bdef.state_schema, chunk_rot3
+                        )
+                        states = build_bedrock_states(
+                            bdef.state_schema,
+                            facing=facing,
+                            vertical_half=half,
+                            pillar_axis=axis,
+                            six_dir=six_dir,
+                        )
+                        be_payload = None
+
+                    out.append(
+                        PlacedVoxel(bx, by, bz, bdef.block_id, states, waterlogged=wl, block_entity=be_payload)
+                    )
+                    emitted_idx += 1
+                    cursor += n_base
+                return out
+
+            # Legacy fallback for older .blend meshes without offsite_bid/offsite_vid attributes
+            if is_group or bdef_obj is None or base_mesh is None:
+                return out
+            n_base = len(base_mesh.vertices)
+            if n_base == 0 or n_eval == n_base or (n_eval % n_base != 0):
                 t = world_mat.translation
                 bx, by, bz = round(t.x), round(t.y), round(t.z)
-                states = _resolve_states_for_object(obj, bdef, world_mat.to_3x3())
-                placed.append(
-                    PlacedVoxel(bx, by, bz, block_id, states, waterlogged=waterlogged, block_entity=block_entity)
+                states = _resolve_states_for_object(obj, bdef_obj, world_mat.to_3x3())
+                out.append(
+                    PlacedVoxel(bx, by, bz, block_id, states, waterlogged=waterlogged_obj, block_entity=block_entity)
                 )
-                continue
+                return out
 
             base_pts = [v.co.copy() for v in base_mesh.vertices]
             bmin = Vector((min(p.x for p in base_pts), min(p.y for p in base_pts), min(p.z for p in base_pts)))
@@ -765,21 +1152,45 @@ def collect_placed_voxels(context: bpy.types.Context) -> list[PlacedVoxel]:
                 cmin = Vector((min(p.x for p in wpts), min(p.y for p in wpts), min(p.z for p in wpts)))
                 cmax = Vector((max(p.x for p in wpts), max(p.y for p in wpts), max(p.z for p in wpts)))
                 chunk_mid = (cmin + cmax) * 0.5
-
                 if basis is not None:
                     i0, i1, i2, b_inv = basis
                     w_mat = Matrix((wpts[i0] - chunk_mid, wpts[i1] - chunk_mid, wpts[i2] - chunk_mid)).transposed()
                     chunk_rot3 = w_mat @ b_inv
                 else:
                     chunk_rot3 = world_mat.to_3x3()
-
                 cell_center = chunk_mid - (chunk_rot3 @ base_mid)
                 bx, by, bz = round(cell_center.x), round(cell_center.y), round(cell_center.z)
-                states = _resolve_states_for_object(obj, bdef, chunk_rot3, force_update_orientation=(c > 0))
-                placed.append(
-                    PlacedVoxel(bx, by, bz, block_id, states, waterlogged=waterlogged, block_entity=block_entity)
+                states = _resolve_states_for_object(obj, bdef_obj, chunk_rot3, force_update_orientation=(c > 0))
+                out.append(
+                    PlacedVoxel(bx, by, bz, block_id, states, waterlogged=waterlogged_obj, block_entity=block_entity)
                 )
         finally:
             eval_obj.to_mesh_clear()
+    finally:
+        for mod, attr_name, orig_val in saved_merge_flags:
+            setattr(mod, attr_name, orig_val)
+
+    return out
+
+
+def collect_voxels_from_object(context: bpy.types.Context, obj: bpy.types.Object) -> list[PlacedVoxel]:
+    """Public helper to evaluate one Offsite block or BlockGroup object (used by Ungroup/Bake & Export)."""
+    hash_to_bdef = {block_id_hash(b.block_id): b for b in get_all_block_defs(context.scene)}
+    return _collect_voxels_from_single_object(context, obj, hash_to_bdef, {})
+
+
+def collect_placed_voxels(context: bpy.types.Context) -> list[PlacedVoxel]:
+    """Read all Offsite blocks, Ctrl+J joined meshes, and BlockGroups (including native Array/Mirror/etc. modifiers)."""
+    scene = context.scene
+    hash_to_bdef = {block_id_hash(b.block_id): b for b in get_all_block_defs(scene)}
+    base_geom_cache: dict[str, tuple[int, list[Vector], Vector, tuple | None]] = {}
+    placed: list[PlacedVoxel] = []
+
+    for obj in scene.objects:
+        if obj.hide_viewport or not is_offsite_exportable_object(obj):
+            continue
+        if _is_object_in_groups_library(obj):
+            continue
+        placed.extend(_collect_voxels_from_single_object(context, obj, hash_to_bdef, base_geom_cache))
 
     return placed
