@@ -32,6 +32,7 @@ from .scene_grid import (
     ensure_rail_mesh,
     get_all_block_defs,
     get_block_def,
+    is_group_edit_active,
     is_offsite_block_object,
     is_offsite_exportable_object,
     is_offsite_group_object,
@@ -323,6 +324,10 @@ class OffsiteSceneSettings(bpy.types.PropertyGroup):
     last_deploy_command: StringProperty(name="Deploy Command", default="")
     last_export_summary: StringProperty(name="Export Summary", default="")
 
+    # Active in-place BlockGroup Edit Source state
+    editing_group_collection: StringProperty(name="Editing Group Collection", default="")
+    editing_group_host: StringProperty(name="Editing Group Host", default="")
+
 
 class VIEW3D_PT_offsite_palette(bpy.types.Panel):
     bl_label = "Offsite — Block Palette"
@@ -378,7 +383,18 @@ class VIEW3D_PT_offsite_palette(bpy.types.Panel):
 
         # Selected block properties, group controls, & preserved container/BlockEntity status badge
         active_obj = context.active_object
+        editing_group = is_group_edit_active(scene)
         selected_exportable = [o for o in context.selected_objects if is_offsite_exportable_object(o)]
+        if editing_group:
+            ed_box = hero.box()
+            ed_label = settings.editing_group_host or settings.editing_group_collection
+            ed_box.label(text=f"Editing: {ed_label}", icon="OUTLINER_COLLECTION")
+            ed_box.operator(
+                "offsite.toggle_edit_group",
+                text="Exit Group Edit (Tab)",
+                icon="CHECKMARK",
+                depress=True,
+            )
         if is_offsite_block_object(active_obj):
             hero.prop(active_obj.offsite_block, "waterlogged", icon="MOD_FLUIDSIM")
             if is_rail_block_id(active_obj.offsite_block.block_id):
@@ -393,16 +409,20 @@ class VIEW3D_PT_offsite_palette(bpy.types.Panel):
                 be_box.label(text=active_obj.offsite_block.block_entity_summary, icon="PACKAGE")
         elif is_offsite_group_object(active_obj):
             grp_row = hero.row(align=True)
-            grp_row.operator("offsite.toggle_edit_group", text="Edit Source", icon="OUTLINER_COLLECTION")
-            grp_row.operator("offsite.ungroup_blocks", text="Ungroup", icon="MOD_EXPLODE")
+            grp_row.operator("offsite.toggle_edit_group", text="Edit Source (Tab)", icon="OUTLINER_COLLECTION")
+            grp_row.operator("offsite.ungroup_blocks", text="Ungroup (Ctrl+Alt+G)", icon="MOD_EXPLODE")
             mod_row = hero.row(align=True)
             op_arr = mod_row.operator("offsite.add_group_modifier", text="+ Array", icon="MOD_ARRAY")
             op_arr.modifier_type = "ARRAY"
             op_mir = mod_row.operator("offsite.add_group_modifier", text="+ Mirror", icon="MOD_MIRROR")
             op_mir.modifier_type = "MIRROR"
 
-        if len(selected_exportable) >= 2:
-            hero.operator("offsite.group_selected_blocks", text=f"Group Selected ({len(selected_exportable)})", icon="GROUP")
+        if len(selected_exportable) >= 2 and not editing_group:
+            hero.operator(
+                "offsite.group_selected_blocks",
+                text=f"Group Selected ({len(selected_exportable)}) [Ctrl+G]",
+                icon="GROUP",
+            )
 
         # Explicit Add Block / Swap Selected buttons (choosing a block icon below only selects it!)
         spawn_row = layout.row(align=True)
@@ -558,15 +578,20 @@ class VIEW3D_PT_offsite_tools(bpy.types.Panel):
         grp_panel = layout.box()
         grp_panel.label(text="Block Groups & Native Modifiers", icon="GROUP")
         g1 = grp_panel.row(align=True)
-        g1.operator("offsite.group_selected_blocks", text="Group Selected", icon="GROUP")
-        g1.operator("offsite.ungroup_blocks", text="Ungroup / Bake", icon="MOD_EXPLODE")
+        g1.operator("offsite.group_selected_blocks", text="Group (Ctrl+G)", icon="GROUP")
+        g1.operator("offsite.ungroup_blocks", text="Ungroup (Ctrl+Alt+G)", icon="MOD_EXPLODE")
         g2 = grp_panel.row(align=True)
-        g2.operator("offsite.toggle_edit_group", text="Edit Source", icon="OUTLINER_COLLECTION")
+        g2.operator(
+            "offsite.toggle_edit_group",
+            text="Exit Edit (Tab)" if is_group_edit_active(context.scene) else "Edit Source (Tab)",
+            icon="OUTLINER_COLLECTION",
+            depress=is_group_edit_active(context.scene),
+        )
         op_a = g2.operator("offsite.add_group_modifier", text="+ Array", icon="MOD_ARRAY")
         op_a.modifier_type = "ARRAY"
         op_m = g2.operator("offsite.add_group_modifier", text="+ Mirror", icon="MOD_MIRROR")
         op_m.modifier_type = "MIRROR"
-        grp_panel.label(text="Tip: Ctrl+J & any Modifiers tab stack also export", icon="INFO")
+        grp_panel.label(text="Shortcuts: Ctrl+G Group | Tab Edit | Ctrl+Alt+G Ungroup", icon="INFO")
 
         box_panel = layout.box()
         box_panel.label(text="Box Fill (Grid Coords)", icon="CUBE")

@@ -39,6 +39,7 @@ from .rail_logic import clear_rail_snapshot, is_rail_block_id, sync_scene_rails
 from .scene_grid import (
     GROUPS_COLLECTION,
     _find_layer_collection,
+    _is_object_in_groups_library,
     collect_placed_voxels,
     collect_voxels_from_object,
     collect_voxels_with_centers_from_object,
@@ -46,9 +47,12 @@ from .scene_grid import (
     create_native_block_group,
     ensure_block_mesh,
     ensure_build_collection,
+    enter_group_edit_mode,
+    exit_group_edit_mode,
     get_all_block_defs,
     get_block_def,
     grid_round,
+    is_group_edit_active,
     is_offsite_block_object,
     is_offsite_exportable_object,
     is_offsite_group_object,
@@ -229,7 +233,14 @@ class OFFSITE_OT_group_selected_blocks(bpy.types.Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context: bpy.types.Context):
-        selected = [o for o in context.selected_objects if is_offsite_exportable_object(o)]
+        if is_group_edit_active(context.scene):
+            self.report({"WARNING"}, "Exit Group Edit (Tab) before creating a new Block Group.")
+            return {"CANCELLED"}
+        selected = [
+            o
+            for o in context.selected_objects
+            if is_offsite_exportable_object(o) and not _is_object_in_groups_library(o)
+        ]
         if not selected:
             self.report({"WARNING"}, "Select one or more Offsite block objects to group.")
             return {"CANCELLED"}
@@ -237,7 +248,7 @@ class OFFSITE_OT_group_selected_blocks(bpy.types.Operator):
         self.report(
             {"INFO"},
             f"Created native Block Group '{host.name}' from {len(selected)} block(s). "
-            "Add Array, Mirror, or other native modifiers in Blender's Modifiers tab.",
+            "Press Tab to edit source in-place, Ctrl+Alt+G to ungroup, or add Array/Mirror in Modifiers tab.",
         )
         return {"FINISHED"}
 
@@ -246,31 +257,36 @@ class OFFSITE_OT_toggle_edit_group(bpy.types.Operator):
     bl_idname = "offsite.toggle_edit_group"
     bl_label = "Toggle Edit Group Source"
     bl_description = (
-        "Show or hide the native Blender Offsite_Groups source collection so you can edit individual blocks inside a Block Group"
+        "Enter or exit in-place editing of the active Block Group's source blocks (Tab shortcut in Object Mode)"
     )
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context: bpy.types.Context):
-        lc = _find_layer_collection(context.view_layer.layer_collection, GROUPS_COLLECTION)
-        if lc is None:
-            self.report({"WARNING"}, "No Offsite_Groups collection exists yet. Group blocks first.")
+        scene = context.scene
+        active = context.active_object
+        if is_group_edit_active(scene):
+            if (
+                is_offsite_group_object(active)
+                and active.offsite_block.group_collection_name != scene.offsite.editing_group_collection
+            ):
+                ok, msg = enter_group_edit_mode(context, active)
+                self.report({"INFO" if ok else "WARNING"}, msg)
+                return {"FINISHED" if ok else "CANCELLED"}
+            _host, msg = exit_group_edit_mode(context)
+            self.report({"INFO"}, msg)
+            return {"FINISHED"}
+
+        host = active if is_offsite_group_object(active) else None
+        if host is None:
+            sel_groups = [o for o in context.selected_objects if is_offsite_group_object(o)]
+            if len(sel_groups) == 1:
+                host = sel_groups[0]
+        if host is None:
+            self.report({"WARNING"}, "Select an Offsite Block Group first (or press Ctrl+G to group blocks).")
             return {"CANCELLED"}
-        lc.exclude = not lc.exclude
-        if not lc.exclude:
-            active = context.active_object
-            if is_offsite_group_object(active):
-                sub_name = active.offsite_block.group_collection_name
-                sub_col = bpy.data.collections.get(sub_name)
-                if sub_col is not None and sub_col.objects:
-                    for o in list(context.selected_objects):
-                        o.select_set(False)
-                    for o in sub_col.objects:
-                        o.select_set(True)
-                    context.view_layer.objects.active = sub_col.objects[0]
-            self.report({"INFO"}, "Group source blocks unlocked at local origin (0,0,0). Click again when done editing.")
-        else:
-            self.report({"INFO"}, "Group source library hidden again; Block Group hosts are active.")
-        return {"FINISHED"}
+        ok, msg = enter_group_edit_mode(context, host)
+        self.report({"INFO" if ok else "WARNING"}, msg)
+        return {"FINISHED" if ok else "CANCELLED"}
 
 
 class OFFSITE_OT_ungroup_blocks(bpy.types.Operator):
@@ -278,13 +294,17 @@ class OFFSITE_OT_ungroup_blocks(bpy.types.Operator):
     bl_label = "Ungroup / Bake Group"
     bl_description = (
         "Expand selected Block Group(s) (including active native Array/Mirror modifiers) "
-        "into individual selectable Offsite block objects"
+        "into individual selectable Offsite block objects (Ctrl+Alt+G shortcut)"
     )
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context: bpy.types.Context):
         scene = context.scene
         groups = [o for o in context.selected_objects if is_offsite_group_object(o)]
+        if is_group_edit_active(scene):
+            exited_host, _ = exit_group_edit_mode(context)
+            if not groups and exited_host is not None:
+                groups = [exited_host]
         if not groups:
             self.report({"WARNING"}, "Select one or more Offsite Block Group objects to ungroup.")
             return {"CANCELLED"}
@@ -898,6 +918,11 @@ class OFFSITE_OT_clear_build(bpy.types.Operator):
                 for member in list(sub.objects):
                     bpy.data.objects.remove(member, do_unlink=True)
                 bpy.data.collections.remove(sub)
+        context.scene.offsite.editing_group_collection = ""
+        context.scene.offsite.editing_group_host = ""
+        lc_root = _find_layer_collection(context.view_layer.layer_collection, GROUPS_COLLECTION)
+        if lc_root is not None:
+            lc_root.exclude = True
         context.scene.offsite.has_imported_region = False
         context.scene.offsite.replace_imported_region = False
         clear_rail_snapshot(context.scene)
@@ -1254,6 +1279,99 @@ class OFFSITE_OT_export_mcpack(bpy.types.Operator, ExportHelper):
             return {"CANCELLED"}
 
 
+class OFFSITE_OT_shortcut_group_blocks(bpy.types.Operator):
+    bl_idname = "offsite.shortcut_group_blocks"
+    bl_label = "Group Offsite Blocks (Ctrl+G)"
+    bl_description = "Group selected Offsite blocks into a native modifier-ready Block Group (passes through for non-Offsite objects)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        if context.mode != "OBJECT" or context.scene is None:
+            return False
+        if is_group_edit_active(context.scene):
+            return False
+        sel = context.selected_objects
+        if not sel:
+            return False
+        if not all(is_offsite_exportable_object(o) and not _is_object_in_groups_library(o) for o in sel):
+            return False
+        return len(sel) >= 2 or is_offsite_block_object(sel[0])
+
+    def execute(self, context: bpy.types.Context):
+        return bpy.ops.offsite.group_selected_blocks()
+
+
+class OFFSITE_OT_shortcut_ungroup_blocks(bpy.types.Operator):
+    bl_idname = "offsite.shortcut_ungroup_blocks"
+    bl_label = "Ungroup Offsite Block Group (Ctrl+Alt+G)"
+    bl_description = "Ungroup/bake selected Offsite Block Group(s) (passes through when no Block Group is selected)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        if context.mode != "OBJECT" or context.scene is None:
+            return False
+        return any(is_offsite_group_object(o) for o in context.selected_objects)
+
+    def execute(self, context: bpy.types.Context):
+        return bpy.ops.offsite.ungroup_blocks()
+
+
+class OFFSITE_OT_shortcut_toggle_edit_group(bpy.types.Operator):
+    bl_idname = "offsite.shortcut_toggle_edit_group"
+    bl_label = "Edit Offsite Block Group (Tab)"
+    bl_description = "Enter or exit in-place editing of an Offsite Block Group (passes through to Mesh Edit Mode for normal objects)"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context: bpy.types.Context) -> bool:
+        if context.mode != "OBJECT" or context.scene is None:
+            return False
+        active = context.active_object
+        if is_offsite_group_object(active):
+            return True
+        if is_group_edit_active(context.scene):
+            if active is None or _is_object_in_groups_library(active):
+                return True
+        return False
+
+    def execute(self, context: bpy.types.Context):
+        return bpy.ops.offsite.toggle_edit_group()
+
+
+_ADDON_KEYMAPS: list[tuple[bpy.types.KeyMap, bpy.types.KeyMapItem]] = []
+
+
+def register_keymaps() -> None:
+    """Bind native Object Mode Ctrl+G / Ctrl+Alt+G / Tab shortcuts for Offsite BlockGroups with pass-through poll()."""
+    unregister_keymaps()
+    wm = getattr(bpy.context, "window_manager", None)
+    if wm is None or wm.keyconfigs.addon is None:
+        return
+    km = wm.keyconfigs.addon.keymaps.new(name="Object Mode", space_type="EMPTY")
+
+    kmi_grp = km.keymap_items.new("offsite.shortcut_group_blocks", type="G", value="PRESS", ctrl=True)
+    _ADDON_KEYMAPS.append((km, kmi_grp))
+
+    kmi_ungrp = km.keymap_items.new(
+        "offsite.shortcut_ungroup_blocks", type="G", value="PRESS", ctrl=True, alt=True
+    )
+    _ADDON_KEYMAPS.append((km, kmi_ungrp))
+
+    kmi_tab = km.keymap_items.new("offsite.shortcut_toggle_edit_group", type="TAB", value="PRESS")
+    _ADDON_KEYMAPS.append((km, kmi_tab))
+
+
+def unregister_keymaps() -> None:
+    for km, kmi in reversed(_ADDON_KEYMAPS):
+        try:
+            km.keymap_items.remove(kmi)
+        except Exception:
+            pass
+    _ADDON_KEYMAPS.clear()
+
+
 CLASSES = (
     OFFSITE_OT_init_session,
     OFFSITE_OT_toggle_grid_snap,
@@ -1268,6 +1386,9 @@ CLASSES = (
     OFFSITE_OT_toggle_edit_group,
     OFFSITE_OT_ungroup_blocks,
     OFFSITE_OT_add_group_modifier,
+    OFFSITE_OT_shortcut_group_blocks,
+    OFFSITE_OT_shortcut_ungroup_blocks,
+    OFFSITE_OT_shortcut_toggle_edit_group,
     OFFSITE_OT_add_custom_block,
     OFFSITE_OT_fill_box,
     OFFSITE_OT_voxelize_mesh,

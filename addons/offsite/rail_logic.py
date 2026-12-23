@@ -508,10 +508,15 @@ def _collect_virtual_modifier_rail_nodes(scene, live_rail_objs: dict[str, object
         return virtual_nodes
 
     mod_sources: list[object] = []
+    editing_col = str(getattr(getattr(scene, "offsite", None), "editing_group_collection", "") or "")
     for obj in scene.objects:
         if obj.hide_viewport or _is_object_in_groups_library(obj):
             continue
-        if is_offsite_group_object(obj) or (obj.name in live_rail_objs and len(obj.modifiers) > 0):
+        if is_offsite_group_object(obj):
+            if editing_col and obj.offsite_block.group_collection_name == editing_col:
+                continue
+            mod_sources.append(obj)
+        elif obj.name in live_rail_objs and len(obj.modifiers) > 0:
             mod_sources.append(obj)
 
     for obj in mod_sources:
@@ -607,7 +612,7 @@ def sync_scene_rails(
     if _IS_SYNCING_RAILS or scene is None:
         return
 
-    from .scene_grid import _is_object_in_groups_library, get_object_block_id, grid_round, is_offsite_block_object
+    from .scene_grid import _is_hidden_group_library_object, get_object_block_id, grid_round, is_offsite_block_object
 
     sc_key = scene.as_pointer()
     prev_snap = _SCENE_RAIL_SNAPSHOT.get(sc_key, {})
@@ -616,7 +621,7 @@ def sync_scene_rails(
     for obj in scene.objects:
         if obj.hide_viewport or not is_offsite_block_object(obj):
             continue
-        if _is_object_in_groups_library(obj):
+        if _is_hidden_group_library_object(scene, obj):
             continue
         bid = get_object_block_id(obj)
         if is_rail_block_id(bid):

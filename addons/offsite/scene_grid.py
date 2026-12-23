@@ -33,6 +33,7 @@ from .rail_logic import (
     RAIL_VARIANT_SLOPE,
     VARIANT_STR_TO_INT,
     can_rail_curve,
+    clear_rail_snapshot,
     extract_rail_direction_from_matrix,
     is_rail_block_id,
     rail_direction_to_variant_and_euler,
@@ -157,6 +158,28 @@ def _is_object_in_groups_library(obj: bpy.types.Object) -> bool:
         return False
     group_cols = {groups_root, *groups_root.children_recursive}
     return any(col in group_cols for col in obj.users_collection)
+
+
+def is_group_edit_active(scene: bpy.types.Scene | None) -> bool:
+    """Return True if an Offsite BlockGroup is currently open in in-place Edit Source mode."""
+    if scene is None:
+        return False
+    settings = getattr(scene, "offsite", None)
+    if settings is None:
+        return False
+    col_name = str(getattr(settings, "editing_group_collection", "") or "").strip()
+    if not col_name:
+        return False
+    return bpy.data.collections.get(col_name) is not None
+
+
+def _is_hidden_group_library_object(scene: bpy.types.Scene, obj: bpy.types.Object) -> bool:
+    """Return True for Offsite_Groups library members EXCEPT those currently open in active Edit Source mode."""
+    if is_group_edit_active(scene):
+        active_col = bpy.data.collections.get(scene.offsite.editing_group_collection)
+        if active_col is not None and any(col == active_col for col in obj.users_collection):
+            return False
+    return _is_object_in_groups_library(obj)
 
 
 def get_object_block_id(obj: bpy.types.Object) -> str:
@@ -746,7 +769,12 @@ def spawn_block_object(
         props.imported_rot_euler = (float(rotation_euler[0]), float(rotation_euler[1]), float(rotation_euler[2]))
     obj["offsite_block_id"] = block_id
 
-    target_col = collection if collection is not None else ensure_build_collection(scene)
+    if collection is not None:
+        target_col = collection
+    elif is_group_edit_active(scene):
+        target_col = bpy.data.collections.get(scene.offsite.editing_group_collection) or ensure_build_collection(scene)
+    else:
+        target_col = ensure_build_collection(scene)
     target_col.objects.link(obj)
 
     if select:
@@ -795,7 +823,11 @@ def count_offsite_blocks(scene: bpy.types.Scene) -> int:
 
 
 def count_offsite_groups(scene: bpy.types.Scene) -> int:
-    return sum(1 for obj in scene.objects if is_offsite_group_object(obj))
+    return sum(
+        1
+        for obj in scene.objects
+        if is_offsite_group_object(obj) and not _is_object_in_groups_library(obj)
+    )
 
 
 def count_preserved_containers(scene: bpy.types.Scene) -> int:
@@ -877,6 +909,121 @@ def create_native_block_group(
     return host
 
 
+def _get_group_collection_info_node(host: bpy.types.Object):
+    mod = host.modifiers.get("OffsiteGroupSource")
+    if mod is None or mod.type != "NODES":
+        mod = next((m for m in host.modifiers if m.type == "NODES" and getattr(m, "node_group", None)), None)
+    if mod is None or getattr(mod, "node_group", None) is None:
+        return None
+    for node in mod.node_group.nodes:
+        if node.bl_idname == "GeometryNodeCollectionInfo":
+            return node
+    return None
+
+
+def enter_group_edit_mode(context: bpy.types.Context, host: bpy.types.Object) -> tuple[bool, str]:
+    """Unlock a BlockGroup's source blocks IN-PLACE at the host's world transform while keeping modifiers live."""
+    scene = context.scene
+    if not is_offsite_group_object(host):
+        return False, "Select an Offsite Block Group first (or press Ctrl+G to group blocks)."
+
+    if is_group_edit_active(scene):
+        exit_group_edit_mode(context)
+
+    sub_name = host.offsite_block.group_collection_name
+    sub_col = bpy.data.collections.get(sub_name)
+    if sub_col is None:
+        return False, f"Group source collection '{sub_name}' was not found."
+
+    lc_root = _find_layer_collection(context.view_layer.layer_collection, GROUPS_COLLECTION)
+    if lc_root is None:
+        return False, "No Offsite_Groups collection exists yet. Group blocks first."
+
+    lc_root.exclude = False
+    for clc in lc_root.children:
+        clc.exclude = clc.collection.name != sub_col.name
+    context.view_layer.update()
+
+    n_col = _get_group_collection_info_node(host)
+    if n_col is not None and n_col.transform_space != "RELATIVE":
+        m_host = host.matrix_world.copy()
+        for member in sub_col.objects:
+            member.matrix_world = m_host @ member.matrix_world
+        n_col.transform_space = "RELATIVE"
+
+    host.display_type = "WIRE"
+    host.hide_select = True
+    scene.offsite.editing_group_collection = sub_col.name
+    scene.offsite.editing_group_host = host.name
+    context.view_layer.update()
+
+    for other in list(context.selected_objects):
+        other.select_set(False)
+    members = list(sub_col.objects)
+    for member in members:
+        member.select_set(True)
+    if members:
+        context.view_layer.objects.active = members[0]
+
+    sync_scene_rails(scene, seed_only=True)
+    return True, f"Editing '{host.name}' in-place ({len(members)} block(s)). Press Tab when done."
+
+
+def exit_group_edit_mode(context: bpy.types.Context) -> tuple[bpy.types.Object | None, str]:
+    """Commit in-place edits back into local group space, hide Offsite_Groups, and re-select the BlockGroup host."""
+    scene = context.scene
+    settings = scene.offsite
+    sub_name = settings.editing_group_collection
+    host_name = settings.editing_group_host
+
+    host = scene.objects.get(host_name) if host_name else None
+    if host is None or not is_offsite_group_object(host):
+        host = next(
+            (
+                o
+                for o in scene.objects
+                if is_offsite_group_object(o) and o.offsite_block.group_collection_name == sub_name
+            ),
+            None,
+        )
+    sub_col = bpy.data.collections.get(sub_name) if sub_name else None
+
+    if host is not None:
+        context.view_layer.update()
+        n_col = _get_group_collection_info_node(host)
+        if n_col is not None and n_col.transform_space == "RELATIVE":
+            try:
+                m_inv = host.matrix_world.inverted()
+            except ValueError:
+                m_inv = Matrix.Identity(4)
+            if sub_col is not None:
+                for member in sub_col.objects:
+                    member.matrix_world = m_inv @ member.matrix_world
+            n_col.transform_space = "ORIGINAL"
+        host.display_type = "TEXTURED"
+        host.hide_select = False
+
+    lc_root = _find_layer_collection(context.view_layer.layer_collection, GROUPS_COLLECTION)
+    if lc_root is not None:
+        for clc in lc_root.children:
+            clc.exclude = False
+        lc_root.exclude = True
+
+    settings.editing_group_collection = ""
+    settings.editing_group_host = ""
+    context.view_layer.update()
+
+    for other in list(context.selected_objects):
+        other.select_set(False)
+    if host is not None:
+        host.select_set(True)
+        context.view_layer.objects.active = host
+
+    clear_rail_snapshot(scene)
+    sync_scene_rails(scene, seed_only=True)
+    return host, f"Exited group edit for '{host.name if host is not None else sub_name}'."
+
+
 def _deterministic_color_for_id(block_id: str) -> tuple[float, float, float]:
     h = hashlib.md5(block_id.encode("utf-8")).digest()
     return (0.25 + (h[0] / 255.0) * 0.65, 0.25 + (h[1] / 255.0) * 0.65, 0.25 + (h[2] / 255.0) * 0.65)
@@ -929,6 +1076,8 @@ def populate_imported_region(
     build_col = ensure_build_collection(scene)
 
     if clear_existing:
+        settings.editing_group_collection = ""
+        settings.editing_group_host = ""
         for obj in list(scene.objects):
             if is_offsite_block_object(obj):
                 bpy.data.objects.remove(obj, do_unlink=True)

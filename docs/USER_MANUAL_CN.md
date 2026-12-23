@@ -1,6 +1,6 @@
 # Offsite 中文用户手册（Minecraft 基岩版 & Realm Blender 插件）
 
-> **适用版本**：Offsite `v0.6.2` · **Blender 4.2+ / 5.2+ LTS** · **Minecraft Bedrock Edition（基岩版）1.26.70 & Realms 领域服**
+> **适用版本**：Offsite `v0.6.3` · **Blender 4.2+ / 5.2+ LTS** · **Minecraft Bedrock Edition（基岩版）1.26.70 & Realms 领域服**
 
 **Offsite** 是一款面向 Minecraft 基岩版与 Realms 领域服的 Blender 官方扩展插件。你可以直接在 Blender 里使用**官方像素贴图与官方方块图标**搭建建筑，也可以把**现有基岩版存档或 Realm 领域服的指定坐标区域**导入 Blender 进行自由改造，最后**无损导出并替换回原地图 / Realm**——包括箱子里的物品、附魔装备、木桶、潜影盒、熔炉、告示牌文字与含水状态都会完整还原。
 
@@ -24,10 +24,10 @@
 
 ### 安装步骤（离线扩展包）
 
-1. 构建或获取安装包 `dist/offsite-0.6.2.zip`（在项目根目录运行 `blender --command extension build --source-dir addons/offsite --output-dir dist` 即可打包；已内置全部 **466 张官方 16×16 像素贴图与 646 枚最新基岩版 1.26.70 官方建筑与铁轨方块 64×64 图标**，安装后**完全离线可用**）。
+1. 构建或获取安装包 `dist/offsite-0.6.3.zip`（在项目根目录运行 `blender --command extension build --source-dir addons/offsite --output-dir dist` 即可打包；已内置全部 **466 张官方 16×16 像素贴图与 646 枚最新基岩版 1.26.70 官方建筑与铁轨方块 64×64 图标**，安装后**完全离线可用**）。
 2. 打开 **Blender 4.2+** 或 **Blender 5.2+ LTS**。
 3. 点击顶部菜单：**编辑（Edit） → 偏好设置（Preferences） → 获取扩展（Get Extensions）**。
-4. 点击右上角下拉箭头 `⌄` → 选择 **从磁盘安装…（Install from Disk...）** → 选中 `offsite-0.6.2.zip` 并勾选启用。
+4. 点击右上角下拉箭头 `⌄` → 选择 **从磁盘安装…（Install from Disk...）** → 选中 `offsite-0.6.3.zip` 并勾选启用。
 5. 回到 3D 视图，按键盘 `N` 键展开右侧边栏，切换到 **`Offsite`** 标签页即可使用。
 
 > **提示**：首次使用时建议点击面板顶部的刷新图标（初始化场景），会自动开启 **1 米绝对网格吸附**、**90° 旋转吸附**以及 **Solid 实体纹理显示模式**，让每个方块都清晰呈现原版像素贴图。
@@ -54,7 +54,7 @@ Offsite 完全遵循 **Blender 原生交互习惯**——不会劫持你的鼠�
 | **像 Minecraft 一样通过 3D 游标放方块与铁轨** | 按 `Shift + 右键` 将 3D 游标点在任意方块表面（**完全兼容 `Array` 阵列、`Mirror` 镜像与 `BlockGroup` 生成的方块**），再点击 **`+ Add Block`**（或 `Shift + A`） | 自动识别点击的方块外露面法线，把新方块或铁轨直接放到对应面外侧的相邻格（如点在阵列桥面顶部即平铺在桥面上，点在侧面即向外延伸，不会错位叠进原方块）；下方的 **`Offset`** 偏移量支持小数精度（如 `0.5`，方便将方块紧贴 Blender `0..1` 网格线与 `Z=0` 地面），且与 3D 游标贴面放置、阵列、铁轨自动连接及导出完全对齐；在 `Array` 阵列铁轨旁继续铺设或修改阵列偏移时，铁轨也会实时自动朝向、爬坡并衔接 |
 | **移动 / 旋转 / 复制 / 删除** | 原生快捷键 `G` / `R` / `Shift + D` / `Alt + D` / `X` / `Ctrl + Z` | 配合顶部 `1m / 90°` 吸附按钮，移动自动对齐整数网格，旋转自动对齐 90° 朝向（楼梯、原木、活板门竖立百叶窗、箱子、漏斗、熔炉朝向导出时自动换算） |
 | **批量替换材质（Swap）** | 选中方块后点击 **`Swap Selected`** | 将当前选中的所有方块一键替换为当前激活的方块材质，同时无损保留原有位置与旋转角度 |
-| **成组与原生修改器（Block Groups）** | 选中多个方块点击 **`Group Selected`**（或原生 `Ctrl + J` 合并），再在修改器面板添加 `Array` / `Mirror` / `Curve` / `Lattice` | 使用 Blender 原生集合 + 几何节点组（`BlockGroup`）或 `Ctrl+J`，可对**整组不同方块**统一叠加阵列、镜像等原生修改器，支持 **`Edit Source`** 编辑原组与 **`Ungroup / Bake`** 烘焙拆散，导出时自动识别每个方块的种类与镜像朝向 |
+| **成组与原生修改器（Block Groups）** | 选中多个方块直接按 **`Ctrl + G`** 成组，按 **`Tab`** 原地进入/退出组内编辑，按 **`Ctrl + Alt + G`** 拆散烘焙（普通非 Offsite 物体完全透传原生快捷键） | 使用 Blender 原生集合 + 几何节点组（`BlockGroup`），可对**整组不同方块**统一叠加 `Array` / `Mirror` / `Curve` / `Lattice` 修改器；按 `Tab` 时源方块直接原地解锁（阵列/镜像保持线框实时预览，且新放方块自动加入组内），导出时自动识别每个方块的种类与镜像朝向 |
 | **含水方块（Waterlogged）** | 选中楼梯、半砖、栅栏等方块后，在顶部卡片勾选 **`Waterlogged`** | 导出至基岩版时自动写入 Layer 1 含水层（在方块组内同样保留） |
 | **1:1 铁轨自动连接（全 4 种铁轨）** | 在 Utility 分类或搜索 `rail` 选择 **普通铁轨 / 动力铁轨 / 探测铁轨 / 激活铁轨** 并放置/拖动/复制 | 1:1 还原 Minecraft 原版 `RailState` 连接机制：实时自动形成 **90° 弯道（`rail_direction 6..9`）**、**45° 爬坡斜轨（`2..5`）**、**2 连接饱和锁定（已有直线不被旁侧新轨掰弯）**、**T 字路口东南法则（默认 South-East，勾选 `Powered / Switched` 即按红石切换分支）**，动力/探测/激活铁轨严格限制直线与斜坡并支持点亮态贴图，且兼容 `Array` 斜坡阵列与 `Mirror` 镜像反射 |
 | **一键生成示例建筑** | 点击图标网格底部的 **`Pavilion`** 按钮 | 自动生成 327 个原生方块组成的示例凉亭（自动叠加当前 `Spawn Offset`） |
@@ -164,7 +164,7 @@ Offsite 完全遵循 **Blender 原生交互习惯**——不会劫持你的鼠�
 
 ### 内置实用工具（`Tools & Custom Blocks` 折叠面板）
 
-- **Block Groups & Native Modifiers（方块成组与原生修改器）**：支持将多个异质方块打包为原生 Blender `BlockGroup`（底层基于 Blender 原生集合 + 几何节点实例实现），提供 **`Group Selected`**、**`Edit Source`**、**`Ungroup / Bake`** 以及快捷 **`+ Array`** / **`+ Mirror`** 按钮；同时兼容原生 **`Ctrl + J`** 合并后的多方块网格。
+- **Block Groups & Native Modifiers（方块成组与原生修改器）**：直接支持 Blender 原生快捷键 **`Ctrl + G`**（成组）、**`Tab`**（原地进入/退出组内方块编辑，编辑期间新添加方块自动入组并实时反映到阵列/镜像预览）与 **`Ctrl + Alt + G`**（烘焙拆散），同时对普通 Blender 物体保持原生快捷键透传，并提供快捷 **`+ Array`** / **`+ Mirror`** 按钮。
 - **Box Fill（盒体填充）**：按网格坐标快速生成实心块体（Solid）、空心房间外壳（Hollow）或批量清空（Clear）。
 - **Mesh to Bedrock Blocks（网格体素化）**：选中任意普通 Blender 3D 模型一键体素化为颜色最匹配的 Minecraft 方块建筑。采用世界空间 `3×3×3` 子体素体积采样 + 6 邻域空心壳体算法，精准还原 1 格厚墙体、房间内腔、门洞缺口与薄片结构，彻底消除墙体内侧多生成一圈方块的问题；勾选 **`Voxelize from Boundary`（默认开启）** 时，例如 `3×3×3 m` 的立方体会精确生成 **`3×3×3`（27 块）** 方块，并支持叠加 `Spawn Offset`。
 - **Add Custom Bedrock Block（自定义方块）**：添加任意基岩版或第三方 Add-On 方块 ID、朝向模式与材质颜色，立即加入右侧图标调色板。

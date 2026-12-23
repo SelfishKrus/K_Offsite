@@ -18,6 +18,7 @@ def register() -> None:
         bpy.utils.register_class(cls)
     bpy.types.VIEW3D_MT_add.append(ui.draw_shift_a_menu)
     rail_logic.register_handlers()
+    operators.register_keymaps()
 
 
 def unregister() -> None:
@@ -25,6 +26,7 @@ def unregister() -> None:
 
     from . import icons, operators, rail_logic, ui
 
+    operators.unregister_keymaps()
     rail_logic.unregister_handlers()
     try:
         bpy.types.VIEW3D_MT_add.remove(ui.draw_shift_a_menu)
