@@ -1,6 +1,6 @@
 # Offsite 中文用户手册（Minecraft 基岩版 & Realm Blender 插件）
 
-> **适用版本**：Offsite `v0.6.5` · **Blender 4.2+ / 5.2+ LTS** · **Minecraft Bedrock Edition（基岩版）1.26.70 & Realms 领域服**
+> **适用版本**：Offsite `v0.6.6` · **Blender 4.2+ / 5.2+ LTS** · **Minecraft Bedrock Edition（基岩版）1.26.70 & Realms 领域服**
 
 **Offsite** 是一款面向 Minecraft 基岩版与 Realms 领域服的 Blender 官方扩展插件。你可以直接在 Blender 里使用**官方像素贴图与官方方块图标**搭建建筑，也可以把**现有基岩版存档或 Realm 领域服的指定坐标区域**导入 Blender 进行自由改造，最后**无损导出并替换回原地图 / Realm**——包括箱子里的物品、附魔装备、木桶、潜影盒、熔炉、告示牌文字与含水状态都会完整还原。
 
@@ -24,13 +24,13 @@
 
 ### 安装步骤（离线扩展包）
 
-1. 构建或获取安装包 `dist/offsite-0.6.5.zip`（在项目根目录运行 `blender --command extension build --source-dir addons/offsite --output-dir dist` 即可打包；已内置全部 **466 张官方 16×16 像素贴图与 646 枚最新基岩版 1.26.70 官方建筑与铁轨方块 64×64 图标**，安装后**完全离线可用**）。
+1. 构建或获取安装包 `dist/offsite-0.6.6.zip`（在项目根目录运行 `blender --command extension build --source-dir addons/offsite --output-dir dist` 即可打包；已内置全部 **466 张官方 16×16 像素贴图与 646 枚最新基岩版 1.26.70 官方建筑与铁轨方块 64×64 图标**，安装后**完全离线可用**）。
 2. 打开 **Blender 4.2+** 或 **Blender 5.2+ LTS**。
 3. 点击顶部菜单：**编辑（Edit） → 偏好设置（Preferences） → 获取扩展（Get Extensions）**。
-4. 点击右上角下拉箭头 `⌄` → 选择 **从磁盘安装…（Install from Disk...）** → 选中 `offsite-0.6.5.zip` 并勾选启用。
+4. 点击右上角下拉箭头 `⌄` → 选择 **从磁盘安装…（Install from Disk...）** → 选中 `offsite-0.6.6.zip` 并勾选启用。
 5. 回到 3D 视图，按键盘 `N` 键展开右侧边栏，切换到 **`Offsite`** 标签页即可使用。
 
-> **提示**：首次使用时建议点击面板顶部的刷新图标（初始化场景），会自动开启 **1 米绝对网格吸附**、**90° 旋转吸附**、**Solid 实体纹理显示模式**以及**玻璃类方块背面剔除**（玻璃、染色玻璃、玻璃板、铜格栅等透明方块背面保持不可见，画面更清爽通透）。
+> **提示**：首次使用时建议点击面板顶部的刷新图标（初始化场景），会自动开启 **1 米绝对网格吸附**、**90° 旋转吸附**、**Solid 实体纹理显示模式**以及 **1:1 Minecraft 玻璃类方块渲染优化**（自动隐藏玻璃、染色玻璃、遮光玻璃、玻璃板、铜格栅、冰、黏液块、蜂蜜块等透明方块的背面与**相邻同种方块之间的共享内面及多余线框边**，同时开启透明阴影，在单块搭建、`BlockGroup` 成组/体素化、`Tab` 组内编辑与 `Array`/`Mirror` 阵列中均实时生效，导出基岩版仍 100% 保留内部方块）。
 
 ---
 

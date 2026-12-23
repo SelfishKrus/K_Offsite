@@ -16,6 +16,7 @@ from bpy.props import (
 
 from . import realms_client
 from .catalog import CATEGORIES, SHAPE_ITEMS, STATE_SCHEMA_ITEMS
+from .glass_logic import is_connected_glass_block, sync_scene_glass
 from .icons import get_icon_id
 from .mcpack import ANIMATION_MODES, sanitize_slug
 from .rail_logic import (
@@ -116,6 +117,8 @@ def _on_waterlogged_update(self, context: bpy.types.Context) -> None:
             )
         else:
             obj.data = ensure_block_mesh(scene, self.block_id, waterlogged=bool(self.waterlogged))
+            if is_connected_glass_block(scene, self.block_id):
+                sync_scene_glass(scene, force=True)
 
 
 def _on_rail_powered_update(self, context: bpy.types.Context) -> None:

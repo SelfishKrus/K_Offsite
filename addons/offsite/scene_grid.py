@@ -23,6 +23,26 @@ from .catalog import (
     build_bedrock_states,
     update_raw_states_with_orientation,
 )
+from .glass_logic import (
+    ATTR_CULL_GID,
+    FACE_ALL,
+    FACE_BOTTOM,
+    FACE_EAST,
+    FACE_NORTH,
+    FACE_SOUTH,
+    FACE_TOP,
+    FACE_WEST,
+    GLASS_CULL_MOD_NAME,
+    clear_glass_snapshot,
+    connected_glass_cull_gid,
+    ensure_object_glass_cull_modifier,
+    group_has_connected_glass,
+    is_connected_glass_block,
+    remove_object_glass_cull_modifier,
+    reset_group_members_face_masks,
+    suppress_glass_sync,
+    sync_scene_glass,
+)
 from .icons import reload_icons
 from .mcpack import sanitize_slug
 from .mcstructure import PlacedVoxel
@@ -226,6 +246,8 @@ def _get_or_create_textured_material(
     mat.diffuse_color = fallback_rgba
     cull_backfaces = alpha_mode in ("CUTOUT", "BLEND")
     mat.use_backface_culling = cull_backfaces
+    if hasattr(mat, "use_transparent_shadow"):
+        mat.use_transparent_shadow = cull_backfaces
     if alpha_mode == "BLEND":
         mat.surface_render_method = "BLENDED"
     elif alpha_mode == "CUTOUT":
@@ -321,6 +343,8 @@ def ensure_glass_backface_culling(context: bpy.types.Context | None = None) -> N
         if not mat.name.startswith("OffsiteMat_") or not mat.name.endswith(("_cutout", "_blend")):
             continue
         mat.use_backface_culling = True
+        if hasattr(mat, "use_transparent_shadow"):
+            mat.use_transparent_shadow = True
         if not mat.use_nodes or mat.node_tree is None:
             continue
         nt = mat.node_tree
@@ -455,6 +479,7 @@ def _stamp_offsite_mesh_attributes(
     block_id: str,
     waterlogged: bool = False,
     rail_meta: int = -1,
+    cull_gid: int = 0,
 ) -> None:
     """Stamp native Blender POINT INT attributes so block identity & vertices survive Ctrl+J, Geometry Nodes, Array & Mirror."""
     n_verts = len(mesh.vertices)
@@ -463,7 +488,7 @@ def _stamp_offsite_mesh_attributes(
     bid_h = block_id_hash(block_id)
     wl_val = 1 if waterlogged else 0
 
-    for attr_name in (ATTR_BLOCK_ID, ATTR_VERT_IDX, ATTR_WATERLOGGED, ATTR_RAIL_META):
+    for attr_name in (ATTR_BLOCK_ID, ATTR_VERT_IDX, ATTR_WATERLOGGED, ATTR_RAIL_META, ATTR_CULL_GID):
         existing_attr = mesh.attributes.get(attr_name)
         if existing_attr is not None:
             mesh.attributes.remove(existing_attr)
@@ -471,9 +496,11 @@ def _stamp_offsite_mesh_attributes(
     a_bid = mesh.attributes.new(ATTR_BLOCK_ID, "INT", "POINT")
     a_vid = mesh.attributes.new(ATTR_VERT_IDX, "INT", "POINT")
     a_wl = mesh.attributes.new(ATTR_WATERLOGGED, "INT", "POINT")
+    a_cg = mesh.attributes.new(ATTR_CULL_GID, "INT", "POINT")
     a_bid.data.foreach_set("value", [bid_h] * n_verts)
     a_vid.data.foreach_set("value", list(range(n_verts)))
     a_wl.data.foreach_set("value", [wl_val] * n_verts)
+    a_cg.data.foreach_set("value", [int(cull_gid)] * n_verts)
     if rail_meta >= 0:
         a_rm = mesh.attributes.new(ATTR_RAIL_META, "INT", "POINT")
         a_rm.data.foreach_set("value", [int(rail_meta)] * n_verts)
@@ -520,6 +547,7 @@ def ensure_rail_mesh(
         and len(existing.materials) > 0
         and ATTR_BLOCK_ID in existing.attributes
         and ATTR_RAIL_META in existing.attributes
+        and ATTR_CULL_GID in existing.attributes
     ):
         return existing
 
@@ -553,7 +581,7 @@ def ensure_rail_mesh(
     bm.free()
 
     rail_meta = (VARIANT_STR_TO_INT[v_norm] << 1) | (1 if is_pw else 0)
-    _stamp_offsite_mesh_attributes(mesh, bdef.block_id, waterlogged=waterlogged, rail_meta=rail_meta)
+    _stamp_offsite_mesh_attributes(mesh, bdef.block_id, waterlogged=waterlogged, rail_meta=rail_meta, cull_gid=0)
     mesh["offsite_canonical_verts"] = len(mesh.vertices)
     mesh.update()
     return mesh
@@ -564,13 +592,16 @@ def ensure_block_mesh(
     block_id: str,
     rebuild: bool = False,
     waterlogged: bool = False,
+    face_mask: int = FACE_ALL,
 ) -> bpy.types.Mesh:
     """Get or build the shared official-textured Mesh datablock for a Bedrock block_id."""
     bdef = get_block_def(scene, block_id)
     if bdef.shape == "RAIL" or is_rail_block_id(bdef.block_id):
         return ensure_rail_mesh(scene, bdef.block_id, variant="FLAT", powered=False, waterlogged=waterlogged, rebuild=rebuild)
+    mask = int(face_mask) & FACE_ALL
     wl_suffix = "_wl" if waterlogged else ""
-    mesh_name = f"OffsiteMesh_{sanitize_slug(bdef.block_id)}{wl_suffix}"
+    mask_suffix = "" if mask == FACE_ALL else f"_fm{mask}"
+    mesh_name = f"OffsiteMesh_{sanitize_slug(bdef.block_id)}{wl_suffix}{mask_suffix}"
     existing = bpy.data.meshes.get(mesh_name)
     if (
         existing is not None
@@ -579,6 +610,8 @@ def ensure_block_mesh(
         and len(existing.materials) > 0
         and ATTR_BLOCK_ID in existing.attributes
         and ATTR_VERT_IDX in existing.attributes
+        and ATTR_CULL_GID in existing.attributes
+        and existing.get("offsite_face_mask", FACE_ALL) == mask
     ):
         return existing
 
@@ -680,10 +713,35 @@ def ensure_block_mesh(
         _add_uv_box(bm, uv_layer, (-0.5, -0.5, -0.5), (0.5, 0.5, 0.5), face_mats)
 
     bm.normal_update()
+    if mask != FACE_ALL:
+        to_remove = []
+        for f in bm.faces:
+            n = f.normal
+            if n.x > 0.7:
+                bit = FACE_EAST
+            elif n.x < -0.7:
+                bit = FACE_WEST
+            elif n.y > 0.7:
+                bit = FACE_NORTH
+            elif n.y < -0.7:
+                bit = FACE_SOUTH
+            elif n.z > 0.7:
+                bit = FACE_TOP
+            else:
+                bit = FACE_BOTTOM
+            if not (mask & bit):
+                to_remove.append(f)
+        for f in to_remove:
+            bm.faces.remove(f)
+        # Remove orphaned 0-face interior wire edges while preserving all 8 canonical vertices
+        for e in [edge for edge in bm.edges if len(edge.link_faces) == 0]:
+            bm.edges.remove(e)
     bm.to_mesh(mesh)
     bm.free()
-    _stamp_offsite_mesh_attributes(mesh, bdef.block_id, waterlogged=waterlogged)
+    cull_gid = connected_glass_cull_gid(scene, bdef.block_id)
+    _stamp_offsite_mesh_attributes(mesh, bdef.block_id, waterlogged=waterlogged, cull_gid=cull_gid)
     mesh["offsite_canonical_verts"] = len(mesh.vertices)
+    mesh["offsite_face_mask"] = mask
     mesh.update()
     return mesh
 
@@ -823,6 +881,7 @@ def spawn_block_object(
     rail_direction: int | None = None,
     rail_powered: bool = False,
     sync_rails: bool = True,
+    sync_glass: bool = True,
 ) -> bpy.types.Object:
     """Spawn a real, selectable native Blender block object sharing the official-textured block mesh."""
     scene = context.scene
@@ -880,11 +939,18 @@ def spawn_block_object(
 
     if is_rail and sync_rails:
         sync_scene_rails(scene, newly_touched=[obj])
+    if sync_glass and is_connected_glass_block(scene, block_id):
+        sync_scene_glass(scene, force=True)
 
     return obj
 
 
-def replace_block_object_type(scene: bpy.types.Scene, obj: bpy.types.Object, new_block_id: str) -> None:
+def replace_block_object_type(
+    scene: bpy.types.Scene,
+    obj: bpy.types.Object,
+    new_block_id: str,
+    sync_glass: bool = True,
+) -> None:
     """Swap an existing Offsite block object's mesh & block_id while preserving transforms & clearing stale NBT."""
     old_id = get_object_block_id(obj)
     wl = get_object_waterlogged(obj)
@@ -907,6 +973,8 @@ def replace_block_object_type(scene: bpy.types.Scene, obj: bpy.types.Object, new
     obj["offsite_block_id"] = new_block_id
     if is_rail_block_id(new_block_id) or is_rail_block_id(old_id):
         sync_scene_rails(scene, newly_touched=[obj])
+    if sync_glass and (is_connected_glass_block(scene, new_block_id) or is_connected_glass_block(scene, old_id)):
+        sync_scene_glass(scene, force=True)
 
 
 def count_offsite_blocks(scene: bpy.types.Scene) -> int:
@@ -958,9 +1026,18 @@ def create_native_block_group(
     pivot = Vector((min_x, min_y, min_z))
 
     for obj in members:
-        # Ensure up-to-date tagged mesh before moving into the group collection
-        if is_offsite_block_object(obj) and obj.data is not None and ATTR_BLOCK_ID not in obj.data.attributes:
-            obj.data = ensure_block_mesh(scene, get_object_block_id(obj), waterlogged=get_object_waterlogged(obj))
+        # Ensure up-to-date tagged full-6-face mesh before moving into the group collection
+        if is_offsite_block_object(obj) and obj.data is not None:
+            bid = get_object_block_id(obj)
+            bdef = get_block_def(scene, bid)
+            n_canon, _, _, _ = _get_canonical_shape_geom(bdef.shape)
+            is_single_mesh = len(obj.data.vertices) <= n_canon
+            if is_single_mesh and (
+                ATTR_BLOCK_ID not in obj.data.attributes
+                or ATTR_CULL_GID not in obj.data.attributes
+                or (is_connected_glass_block(scene, bid) and obj.data.get("offsite_face_mask", FACE_ALL) != FACE_ALL)
+            ):
+                obj.data = ensure_block_mesh(scene, bid, waterlogged=get_object_waterlogged(obj), face_mask=FACE_ALL)
         obj.location = obj.location - pivot
         for col in list(obj.users_collection):
             col.objects.unlink(obj)
@@ -997,10 +1074,14 @@ def create_native_block_group(
     ng.links.new(n_real.outputs["Geometry"], n_out.inputs["Geometry"])
     gn_mod.node_group = ng
 
+    if group_has_connected_glass(scene, host):
+        ensure_object_glass_cull_modifier(host)
+
     for other in list(context.selected_objects):
         other.select_set(False)
     host.select_set(True)
     context.view_layer.objects.active = host
+    sync_scene_glass(scene, force=True)
     return host
 
 
@@ -1061,6 +1142,7 @@ def enter_group_edit_mode(context: bpy.types.Context, host: bpy.types.Object) ->
         context.view_layer.objects.active = members[0]
 
     sync_scene_rails(scene, seed_only=True)
+    sync_scene_glass(scene, force=True)
     return True, f"Editing '{host.name}' in-place ({len(members)} block(s)). Press Tab when done."
 
 
@@ -1094,7 +1176,12 @@ def exit_group_edit_mode(context: bpy.types.Context) -> tuple[bpy.types.Object |
             if sub_col is not None:
                 for member in sub_col.objects:
                     member.matrix_world = m_inv @ member.matrix_world
+                reset_group_members_face_masks(scene, sub_col)
             n_col.transform_space = "ORIGINAL"
+        if group_has_connected_glass(scene, host):
+            ensure_object_glass_cull_modifier(host)
+        else:
+            remove_object_glass_cull_modifier(host)
         host.display_type = "TEXTURED"
         host.hide_select = False
 
@@ -1116,6 +1203,8 @@ def exit_group_edit_mode(context: bpy.types.Context) -> tuple[bpy.types.Object |
 
     clear_rail_snapshot(scene)
     sync_scene_rails(scene, seed_only=True)
+    clear_glass_snapshot(scene)
+    sync_scene_glass(scene, force=True)
     return host, f"Exited group edit for '{host.name if host is not None else sub_name}'."
 
 
@@ -1209,29 +1298,32 @@ def populate_imported_region(
 
     min_x, min_y, min_z = region.bounds_min
     spawned = 0
-    for v in region.voxels:
-        bdef = get_block_def(scene, v.block_id)
-        # Inverse of (rx, ry, rz) = (bx, bz, -by) anchored at bounds_min:
-        bx = v.wx - min_x
-        by = min_z - v.wz
-        bz = v.wy - min_y
-        rot = bedrock_states_to_blender_euler(bdef.shape, bdef.state_schema, v.states)
-        spawn_block_object(
-            context,
-            v.block_id,
-            location=(bx, by, bz),
-            rotation_euler=rot,
-            waterlogged=v.waterlogged,
-            raw_states=v.states,
-            block_entity=v.block_entity,
-            collection=build_col,
-            select=False,
-            sync_rails=False,
-        )
-        spawned += 1
+    with suppress_glass_sync():
+        for v in region.voxels:
+            bdef = get_block_def(scene, v.block_id)
+            # Inverse of (rx, ry, rz) = (bx, bz, -by) anchored at bounds_min:
+            bx = v.wx - min_x
+            by = min_z - v.wz
+            bz = v.wy - min_y
+            rot = bedrock_states_to_blender_euler(bdef.shape, bdef.state_schema, v.states)
+            spawn_block_object(
+                context,
+                v.block_id,
+                location=(bx, by, bz),
+                rotation_euler=rot,
+                waterlogged=v.waterlogged,
+                raw_states=v.states,
+                block_entity=v.block_entity,
+                collection=build_col,
+                select=False,
+                sync_rails=False,
+                sync_glass=False,
+            )
+            spawned += 1
 
     # Seed rail tracker with exact imported rail states (preserves existing switches/curves untouched!)
     sync_scene_rails(scene, seed_only=True)
+    sync_scene_glass(scene, force=True)
 
     # Sync export settings so exporting back replaces the exact imported region seamlessly
     settings.target_x = min_x
@@ -1467,7 +1559,10 @@ def _collect_voxels_from_single_object(
 
     out: list[PlacedVoxel] = []
     centers: list[tuple[float, float, float]] = []
-    has_non_group_modifiers = any(m.type != "NODES" or m.name != "OffsiteGroupSource" for m in obj.modifiers)
+    has_non_group_modifiers = any(
+        m.type != "NODES" or m.name not in ("OffsiteGroupSource", GLASS_CULL_MOD_NAME)
+        for m in obj.modifiers
+    )
     try:
         depsgraph = context.evaluated_depsgraph_get()
         eval_obj = obj.evaluated_get(depsgraph)

@@ -27,6 +27,14 @@ from .catalog import (
     compute_instance_euler,
     nearest_catalog_block,
 )
+from .glass_logic import (
+    clear_glass_snapshot,
+    ensure_object_glass_cull_modifier,
+    group_has_connected_glass,
+    is_connected_glass_block,
+    suppress_glass_sync,
+    sync_scene_glass,
+)
 from .icons import reload_icons
 from .mcpack import (
     build_behavior_pack_files,
@@ -316,27 +324,30 @@ class OFFSITE_OT_ungroup_blocks(bpy.types.Operator):
         spawned_objs: list[bpy.types.Object] = []
         cols_to_check: set[str] = set()
 
-        for grp in groups:
-            voxels_with_centers = collect_voxels_with_centers_from_object(context, grp)
-            if grp.offsite_block.group_collection_name:
-                cols_to_check.add(grp.offsite_block.group_collection_name)
-            for v, center in voxels_with_centers:
-                bdef = get_block_def(scene, v.block_id)
-                rot = bedrock_states_to_blender_euler(bdef.shape, bdef.state_schema, v.states)
-                obj = spawn_block_object(
-                    context,
-                    v.block_id,
-                    location=center,
-                    rotation_euler=rot,
-                    waterlogged=v.waterlogged,
-                    raw_states=v.states,
-                    collection=build_col,
-                    select=False,
-                    sync_rails=False,
-                )
-                spawned_objs.append(obj)
-            bpy.data.objects.remove(grp, do_unlink=True)
+        with suppress_glass_sync():
+            for grp in groups:
+                voxels_with_centers = collect_voxels_with_centers_from_object(context, grp)
+                if grp.offsite_block.group_collection_name:
+                    cols_to_check.add(grp.offsite_block.group_collection_name)
+                for v, center in voxels_with_centers:
+                    bdef = get_block_def(scene, v.block_id)
+                    rot = bedrock_states_to_blender_euler(bdef.shape, bdef.state_schema, v.states)
+                    obj = spawn_block_object(
+                        context,
+                        v.block_id,
+                        location=center,
+                        rotation_euler=rot,
+                        waterlogged=v.waterlogged,
+                        raw_states=v.states,
+                        collection=build_col,
+                        select=False,
+                        sync_rails=False,
+                        sync_glass=False,
+                    )
+                    spawned_objs.append(obj)
+                bpy.data.objects.remove(grp, do_unlink=True)
         sync_scene_rails(scene, seed_only=True)
+        sync_scene_glass(scene, force=True)
 
         # Clean up source collections no longer referenced by any remaining BlockGroup
         still_used = {
@@ -390,6 +401,11 @@ class OFFSITE_OT_add_group_modifier(bpy.types.Operator):
             mod.use_mirror_merge = False
         else:
             mod = obj.modifiers.new(mtype.title(), mtype)
+        if (is_offsite_group_object(obj) and group_has_connected_glass(context.scene, obj)) or (
+            is_offsite_block_object(obj) and is_connected_glass_block(context.scene, obj.offsite_block.block_id)
+        ):
+            ensure_object_glass_cull_modifier(obj)
+            sync_scene_glass(context.scene, force=True)
         self.report({"INFO"}, f"Added native Blender {mod.type} modifier to '{obj.name}'. Adjust settings in Modifiers tab.")
         return {"FINISHED"}
 
@@ -407,8 +423,10 @@ class OFFSITE_OT_replace_selected(bpy.types.Operator):
         if not selected:
             self.report({"WARNING"}, "Select one or more Offsite block objects first.")
             return {"CANCELLED"}
-        for obj in selected:
-            replace_block_object_type(scene, obj, bid)
+        with suppress_glass_sync():
+            for obj in selected:
+                replace_block_object_type(scene, obj, bid, sync_glass=False)
+        sync_scene_glass(scene, force=True)
         self.report({"INFO"}, f"Replaced {len(selected)} selected block(s) with {bid}.")
         return {"FINISHED"}
 
@@ -437,6 +455,7 @@ class OFFSITE_OT_snap_selected(bpy.types.Operator):
                 round(obj.rotation_euler.z / half_pi) * half_pi,
             )
         sync_scene_rails(context.scene)
+        sync_scene_glass(context.scene, force=True)
         self.report({"INFO"}, f"Snapped {len(selected)} block(s) to exact 1m grid and 90° angles.")
         return {"FINISHED"}
 
@@ -516,23 +535,32 @@ class OFFSITE_OT_fill_box(bpy.types.Operator):
 
         bid = settings.active_block_id
         changed = 0
-        for bx in range(x0, x1 + 1):
-            for by in range(y0, y1 + 1):
-                for bz in range(z0, z1 + 1):
-                    if self.mode == "HOLLOW":
-                        if not (bx in (x0, x1) or by in (y0, y1) or bz in (z0, z1)):
-                            continue
-                    old = existing_map.get((bx, by, bz))
-                    if self.mode == "CLEAR":
-                        if old is not None:
-                            bpy.data.objects.remove(old, do_unlink=True)
-                            changed += 1
-                    else:
-                        if old is not None:
-                            replace_block_object_type(scene, old, bid)
+        with suppress_glass_sync():
+            for bx in range(x0, x1 + 1):
+                for by in range(y0, y1 + 1):
+                    for bz in range(z0, z1 + 1):
+                        if self.mode == "HOLLOW":
+                            if not (bx in (x0, x1) or by in (y0, y1) or bz in (z0, z1)):
+                                continue
+                        old = existing_map.get((bx, by, bz))
+                        if self.mode == "CLEAR":
+                            if old is not None:
+                                bpy.data.objects.remove(old, do_unlink=True)
+                                changed += 1
                         else:
-                            spawn_block_object(context, bid, location=(bx, by, bz), collection=build_col, select=False)
-                        changed += 1
+                            if old is not None:
+                                replace_block_object_type(scene, old, bid, sync_glass=False)
+                            else:
+                                spawn_block_object(
+                                    context,
+                                    bid,
+                                    location=(bx, by, bz),
+                                    collection=build_col,
+                                    select=False,
+                                    sync_glass=False,
+                                )
+                            changed += 1
+        sync_scene_glass(scene, force=True)
 
         self.report({"INFO"}, f"Box {self.mode.lower()}: updated {changed} block object(s).")
         return {"FINISHED"}
@@ -791,17 +819,19 @@ class OFFSITE_OT_voxelize_mesh(bpy.types.Operator):
                 tmp_col = bpy.data.collections.new("_OffsiteVoxTmp")
                 spawned_objs: list[bpy.types.Object] = []
                 try:
-                    for (gx, gy, gz), pidx in sorted(occupied_cells.items()):
-                        obj = spawn_block_object(
-                            context,
-                            block_for_poly(pidx),
-                            location=(round(gx + ox, 4), round(gy + oy, 4), round(gz + oz, 4)),
-                            collection=tmp_col,
-                            select=False,
-                            sync_rails=False,
-                        )
-                        spawned_objs.append(obj)
-                        added += 1
+                    with suppress_glass_sync():
+                        for (gx, gy, gz), pidx in sorted(occupied_cells.items()):
+                            obj = spawn_block_object(
+                                context,
+                                block_for_poly(pidx),
+                                location=(round(gx + ox, 4), round(gy + oy, 4), round(gz + oz, 4)),
+                                collection=tmp_col,
+                                select=False,
+                                sync_rails=False,
+                                sync_glass=False,
+                            )
+                            spawned_objs.append(obj)
+                            added += 1
                     group_host = create_native_block_group(
                         context,
                         spawned_objs,
@@ -812,17 +842,20 @@ class OFFSITE_OT_voxelize_mesh(bpy.types.Operator):
             else:
                 vox_col = bpy.data.collections.new(f"Offsite_Vox_{source_name}")
                 build_col.children.link(vox_col)
-                for (gx, gy, gz), pidx in sorted(occupied_cells.items()):
-                    obj = spawn_block_object(
-                        context,
-                        block_for_poly(pidx),
-                        location=(round(gx + ox, 4), round(gy + oy, 4), round(gz + oz, 4)),
-                        collection=vox_col,
-                        select=False,
-                        sync_rails=False,
-                    )
-                    ungrouped_objs.append(obj)
-                    added += 1
+                with suppress_glass_sync():
+                    for (gx, gy, gz), pidx in sorted(occupied_cells.items()):
+                        obj = spawn_block_object(
+                            context,
+                            block_for_poly(pidx),
+                            location=(round(gx + ox, 4), round(gy + oy, 4), round(gz + oz, 4)),
+                            collection=vox_col,
+                            select=False,
+                            sync_rails=False,
+                            sync_glass=False,
+                        )
+                        ungrouped_objs.append(obj)
+                        added += 1
+                sync_scene_glass(scene, force=True)
         finally:
             eval_obj.to_mesh_clear()
 
@@ -938,16 +971,19 @@ class OFFSITE_OT_load_sample_pavilion(bpy.types.Operator):
         put(4, 4, 6, "minecraft:lantern", "LANTERN", half=1)
 
         ox, oy, oz = (round(float(v), 4) for v in scene.offsite.spawn_offset)
-        for (x, y, z), (bid, shape, facing, half, axis) in sorted(spec.items()):
-            rot = compute_instance_euler(shape, facing=facing, vertical_half=half, pillar_axis=axis)
-            spawn_block_object(
-                context,
-                bid,
-                location=(round(x + ox, 4), round(y + oy, 4), round(z + oz, 4)),
-                rotation_euler=rot,
-                collection=build_col,
-                select=False,
-            )
+        with suppress_glass_sync():
+            for (x, y, z), (bid, shape, facing, half, axis) in sorted(spec.items()):
+                rot = compute_instance_euler(shape, facing=facing, vertical_half=half, pillar_axis=axis)
+                spawn_block_object(
+                    context,
+                    bid,
+                    location=(round(x + ox, 4), round(y + oy, 4), round(z + oz, 4)),
+                    rotation_euler=rot,
+                    collection=build_col,
+                    select=False,
+                    sync_glass=False,
+                )
+        sync_scene_glass(scene, force=True)
 
         scene.offsite.has_imported_region = False
         scene.offsite.replace_imported_region = False
@@ -983,6 +1019,7 @@ class OFFSITE_OT_clear_build(bpy.types.Operator):
         context.scene.offsite.has_imported_region = False
         context.scene.offsite.replace_imported_region = False
         clear_rail_snapshot(context.scene)
+        clear_glass_snapshot(context.scene)
         self.report({"INFO"}, f"Cleared {removed} Offsite block/group object(s).")
         return {"FINISHED"}
 

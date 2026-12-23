@@ -7,7 +7,7 @@ def register() -> None:
     import bpy
     from bpy.props import PointerProperty
 
-    from . import icons, operators, rail_logic, scene_grid, ui
+    from . import glass_logic, icons, operators, rail_logic, scene_grid, ui
 
     icons.ensure_previews()
     for cls in ui.CLASSES:
@@ -23,15 +23,20 @@ def register() -> None:
         scene_grid.ensure_glass_backface_culling(getattr(bpy, "context", None))
     except Exception:
         pass
+    try:
+        glass_logic.upgrade_existing_scene_glass(getattr(bpy, "context", None))
+    except Exception:
+        pass
 
 
 def unregister() -> None:
     import bpy
 
-    from . import icons, operators, rail_logic, ui
+    from . import glass_logic, icons, operators, rail_logic, ui
 
     operators.unregister_keymaps()
     rail_logic.unregister_handlers()
+    glass_logic.clear_glass_snapshot()
     try:
         bpy.types.VIEW3D_MT_add.remove(ui.draw_shift_a_menu)
     except ValueError:

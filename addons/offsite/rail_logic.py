@@ -434,6 +434,8 @@ def _modifier_signature(obj) -> tuple:
         return ()
     sig = []
     for m in obj.modifiers:
+        if m.type == "NODES" and m.name == "OffsiteGlassCull":
+            continue
         if m.type == "ARRAY":
             sig.append(
                 (
@@ -848,16 +850,27 @@ def stitch_modifier_rails(placed: list, modifier_rail_indices: set[int]) -> None
 
 
 def _on_depsgraph_update_post(scene, depsgraph) -> None:
-    if _IS_SYNCING_RAILS:
-        return
+    if not _IS_SYNCING_RAILS:
+        try:
+            sync_scene_rails(scene)
+        except Exception:
+            pass
     try:
-        sync_scene_rails(scene)
+        from .glass_logic import sync_scene_glass
+
+        sync_scene_glass(scene)
     except Exception:
         pass
 
 
 def _on_load_post(_dummy) -> None:
     clear_rail_snapshot()
+    try:
+        from .glass_logic import clear_glass_snapshot
+
+        clear_glass_snapshot()
+    except Exception:
+        pass
 
 
 def register_handlers() -> None:
