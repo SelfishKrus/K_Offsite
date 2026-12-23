@@ -7,7 +7,7 @@ def register() -> None:
     import bpy
     from bpy.props import PointerProperty
 
-    from . import icons, operators, rail_logic, ui
+    from . import icons, operators, rail_logic, scene_grid, ui
 
     icons.ensure_previews()
     for cls in ui.CLASSES:
@@ -19,6 +19,10 @@ def register() -> None:
     bpy.types.VIEW3D_MT_add.append(ui.draw_shift_a_menu)
     rail_logic.register_handlers()
     operators.register_keymaps()
+    try:
+        scene_grid.ensure_glass_backface_culling(getattr(bpy, "context", None))
+    except Exception:
+        pass
 
 
 def unregister() -> None:

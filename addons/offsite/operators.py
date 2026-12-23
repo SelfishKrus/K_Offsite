@@ -47,6 +47,7 @@ from .scene_grid import (
     create_native_block_group,
     ensure_block_mesh,
     ensure_build_collection,
+    ensure_glass_backface_culling,
     enter_group_edit_mode,
     exit_group_edit_mode,
     get_all_block_defs,
@@ -101,6 +102,8 @@ def _ensure_solid_texture_shading(context: bpy.types.Context) -> None:
                 for space in area.spaces:
                     if space.type == "VIEW_3D" and space.shading.type == "SOLID":
                         space.shading.color_type = "TEXTURE"
+                        space.shading.show_backface_culling = True
+    ensure_glass_backface_culling(context)
 
 
 class OFFSITE_OT_init_session(bpy.types.Operator):
@@ -552,6 +555,8 @@ class OFFSITE_OT_voxelize_mesh(bpy.types.Operator):
         if is_group_edit_active(scene):
             exit_group_edit_mode(context)
 
+        _ensure_solid_texture_shading(context)
+        source_name = source_obj.name
         build_col = ensure_build_collection(scene)
 
         depsgraph = context.evaluated_depsgraph_get()
@@ -561,6 +566,7 @@ class OFFSITE_OT_voxelize_mesh(bpy.types.Operator):
         added = 0
         group_output = bool(settings.voxelize_group_output)
         group_host: bpy.types.Object | None = None
+        ungrouped_objs: list[bpy.types.Object] = []
         try:
             if len(eval_mesh.vertices) == 0 or len(eval_mesh.polygons) == 0:
                 self.report({"WARNING"}, f"Mesh '{source_obj.name}' has no polygons to voxelize.")
@@ -804,10 +810,10 @@ class OFFSITE_OT_voxelize_mesh(bpy.types.Operator):
                 finally:
                     bpy.data.collections.remove(tmp_col)
             else:
-                vox_col = bpy.data.collections.new(f"Offsite_Vox_{source_obj.name}")
+                vox_col = bpy.data.collections.new(f"Offsite_Vox_{source_name}")
                 build_col.children.link(vox_col)
                 for (gx, gy, gz), pidx in sorted(occupied_cells.items()):
-                    spawn_block_object(
+                    obj = spawn_block_object(
                         context,
                         block_for_poly(pidx),
                         location=(round(gx + ox, 4), round(gy + oy, 4), round(gz + oz, 4)),
@@ -815,19 +821,30 @@ class OFFSITE_OT_voxelize_mesh(bpy.types.Operator):
                         select=False,
                         sync_rails=False,
                     )
+                    ungrouped_objs.append(obj)
                     added += 1
         finally:
             eval_obj.to_mesh_clear()
+
+        if bool(settings.voxelize_remove_original):
+            orig_mesh = source_obj.data if isinstance(source_obj.data, bpy.types.Mesh) else None
+            bpy.data.objects.remove(source_obj, do_unlink=True)
+            if orig_mesh is not None and orig_mesh.users == 0:
+                bpy.data.meshes.remove(orig_mesh)
+            if not group_output and ungrouped_objs:
+                for o in ungrouped_objs:
+                    o.select_set(True)
+                context.view_layer.objects.active = ungrouped_objs[0]
 
         mode_lbl = "boundary-aligned" if settings.voxelize_from_boundary else "center-grid"
         if group_host is not None:
             self.report(
                 {"INFO"},
-                f"Voxelized '{source_obj.name}' ({mode_lbl}) into Block Group '{group_host.name}' ({added} block(s)). "
+                f"Voxelized '{source_name}' ({mode_lbl}) into Block Group '{group_host.name}' ({added} block(s)). "
                 "Press Tab to edit or Ctrl+Alt+G to ungroup.",
             )
         else:
-            self.report({"INFO"}, f"Voxelized '{source_obj.name}' ({mode_lbl}) into {added} selectable Bedrock block(s).")
+            self.report({"INFO"}, f"Voxelized '{source_name}' ({mode_lbl}) into {added} selectable Bedrock block(s).")
         return {"FINISHED"}
 
 

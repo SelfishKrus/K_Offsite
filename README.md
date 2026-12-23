@@ -2,7 +2,7 @@
 
 > **中文用户请阅读**：📖 [**中文用户手册（含 3 段操作演示视频与步骤截图）**](docs/USER_MANUAL_CN.md)
 
-**Offsite** (`v0.6.4`) is a Blender 4.2+ / 5.2+ Extension for **Minecraft Bedrock Edition & Realms**: build from scratch using **646 official Bedrock 1.26.70 architecture & railroad blocks** with **official Minecraft textures**, an **image-led icon palette**, **Minecraft-style 3D Cursor surface placement**, **1:1 Minecraft rail connection logic**, and **100% native Blender object & modifier workflows**, or **import any coordinate range from a Bedrock / Realm map into Blender**, edit it natively, and **export it back to replace edited & deleted blocks** while **restoring special container & BlockEntity states** (chests with items & enchantments, double chests, barrels, shulker boxes, furnaces, hoppers, signs, rails, and waterlogged states).
+**Offsite** (`v0.6.5`) is a Blender 4.2+ / 5.2+ Extension for **Minecraft Bedrock Edition & Realms**: build from scratch using **646 official Bedrock 1.26.70 architecture & railroad blocks** with **official Minecraft textures**, an **image-led icon palette**, **Minecraft-style 3D Cursor surface placement**, **1:1 Minecraft rail connection logic**, and **100% native Blender object & modifier workflows**, or **import any coordinate range from a Bedrock / Realm map into Blender**, edit it natively, and **export it back to replace edited & deleted blocks** while **restoring special container & BlockEntity states** (chests with items & enchantments, double chests, barrels, shulker boxes, furnaces, hoppers, signs, rails, and waterlogged states).
 
 ![Offsite Official Icon Palette & Native Textured Blocks](docs/images/01_palette_ui.png)
 
@@ -11,7 +11,7 @@
 ## Features
 
 - **Complete Latest Bedrock Edition Architecture & Railroad Library (646 Built-in Blocks + Auto-Registration)**
-  - Bundled official vanilla Bedrock `1.26.70` textures (`Mojang/bedrock-samples`, 466 normalized `16×16` PNG textures & 646 `64×64` PNG icons) with crisp pixel-art **`Closest` interpolation**, upright world-aligned UVs, and Solid-mode Texture shading (`color_type = 'TEXTURE'`).
+  - Bundled official vanilla Bedrock `1.26.70` textures (`Mojang/bedrock-samples`, 466 normalized `16×16` PNG textures & 646 `64×64` PNG icons) with crisp pixel-art **`Closest` interpolation**, upright world-aligned UVs, Solid-mode Texture shading (`color_type = 'TEXTURE'`), and automatic **backface culling on glass-like / cutout blocks** across Solid, Material Preview (EEVEE), and Rendered (Cycles) viewports for clean visual clarity.
   - Covers every architecture family in latest Bedrock Edition plus **all 4 railroad blocks** (`minecraft:rail`, `minecraft:golden_rail`, `minecraft:detector_rail`, `minecraft:activator_rail`) with **1:1 Minecraft `BaseRailBlock` / `RailState` connection logic**—live straight/curved (`6..9` with `rail_normal_turned.png`) and 45° ascending sloped (`2..5`) 3D track meshes, 2-connection saturation locking, South-East Rule & redstone T-junction switching (`Powered / Switched` toggle), non-curving Powered/Detector/Activator rails with glowing `rail_data_bit=1` textures, move/delete self-healing, and diagonal `Array` ramp / `Mirror` reflection support.
 - **Image-Led Creative-Inventory UI, Minecraft-Style 3D Cursor Placement & Spawn Offset**
   - Clicking any official block icon in the 5-column palette grid (with automatic pagination when browsing >100 blocks) or hero popup gallery **only selects** the active block—blocks spawn **only when you click `Add Block`** (or invoke native `Shift + A → Offsite Bedrock Block`).
@@ -20,7 +20,7 @@
 - **100% Native Blender Workflow, Block Groups & Modifier Support**
   - Every placed or imported block is a real selectable Blender object sharing a lightweight linked textured `Mesh` datablock inside `Offsite_Build`, using native **`G`**, **`R`**, **`Shift+D` / `Alt+D`**, **`X`**, and **`Ctrl+Z`**.
   - **Native Block Groups (`Ctrl + G` / `Tab` / `Ctrl + Alt + G`)**: Press **`Ctrl + G`** on selected Offsite blocks to group them into a native Blender **Collection + Geometry Nodes Mesh host** (`BlockGroup`) that accepts **`Array`**, **`Mirror`**, **`Curve`**, **`Lattice`**, and **`Simple Deform`** modifiers; press **`Tab`** to enter/exit **in-place source editing** right at the group's world location (with live wireframe modifier preview and automatic insertion of newly added blocks), and **`Ctrl + Alt + G`** to **Ungroup / Bake** (all 3 shortcuts pass through untouched for non-Offsite Blender objects).
-  - **Precision Mesh Voxelizer (`Voxelize from Boundary` & Center-Grid)**: Uses world-space `3×3×3` sub-voxel volume sampling, thin-sheet fallback, and 6-neighbor shell hollowing to preserve exact `1 m` wall thickness, hollow rooms, doorways, and `3×3×3 m` dimensions without inner-wall bloat—automatically grouped into a selected modifier-ready **`BlockGroup`** by default (`Tab` to edit in-place, `Ctrl + Alt + G` to ungroup).
+  - **Precision Mesh Voxelizer (`Voxelize from Boundary` & Center-Grid)**: Uses world-space `3×3×3` sub-voxel volume sampling, thin-sheet fallback, and 6-neighbor shell hollowing to preserve exact `1 m` wall thickness, hollow rooms, doorways, and `3×3×3 m` dimensions without inner-wall bloat—automatically grouped into a selected modifier-ready **`BlockGroup`** and removing the original source mesh by default (`Group Result` & `Remove Original Mesh` toggles; `Ctrl + Z` restores the original mesh).
 - **Minecraft Bedrock & Realm Coordinate-Range Map Import (`From..To`)**
   - Pure-Python Mojang LevelDB reader (supports `CURRENT`/`MANIFEST`, SSTable `.ldb` Index-filtered blocks with raw-deflate/zlib decompression, `.log` WAL overlay, SubChunk `v8/v9`, and BlockEntity `0x31` NBT).
   - Supports **Local World Folders** (with automatic Windows Bedrock/GDK world & downloaded-Realm scanner), **`.mcworld` / `.mcstructure` archives**, and **Direct Realm Cloud Download** via Microsoft/Xbox Live device-code sign-in.
@@ -40,7 +40,7 @@ K_Offsite/
 │   ├── images/                          # 5 live Blender 5.2 UI screenshots
 │   └── videos/                          # 3 recorded 720p H.264 MP4 tutorials (with CN subtitles)
 ├── addons/
-│   └── offsite/                         # Blender 4.2+ / 5.2+ Extension Add-on (v0.6.4)
+│   └── offsite/                         # Blender 4.2+ / 5.2+ Extension Add-on (v0.6.5)
 │       ├── blender_manifest.toml        # Blender Extension manifest
 │       ├── __init__.py                  # Extension registration, Shift+A hook & rail sync handler
 │       ├── catalog.py                   # 646 Bedrock 1.26.70 architecture & rail blocks
@@ -70,13 +70,13 @@ K_Offsite/
 ### Option 1: Build & Auto-Install via PowerShell (Blender 4.2+ / 5.2+)
 ```powershell
 blender --command extension build --source-dir addons/offsite --output-dir dist
-blender --command extension install-file -r user_default -e dist/offsite-0.6.4.zip
+blender --command extension install-file -r user_default -e dist/offsite-0.6.5.zip
 ```
 
 ### Option 2: Install from Disk in Blender UI
-1. Build `dist/offsite-0.6.4.zip` (or download from releases).
+1. Build `dist/offsite-0.6.5.zip` (or download from releases).
 2. In Blender, open **Edit → Preferences → Get Extensions**.
-3. Click the top-right dropdown (`⌄`) → **Install from Disk...** and choose `dist/offsite-0.6.4.zip`.
+3. Click the top-right dropdown (`⌄`) → **Install from Disk...** and choose `dist/offsite-0.6.5.zip`.
 
 ---
 

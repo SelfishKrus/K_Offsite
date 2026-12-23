@@ -224,6 +224,8 @@ def _get_or_create_textured_material(
         mat.use_nodes = True
 
     mat.diffuse_color = fallback_rgba
+    cull_backfaces = alpha_mode in ("CUTOUT", "BLEND")
+    mat.use_backface_culling = cull_backfaces
     if alpha_mode == "BLEND":
         mat.surface_render_method = "BLENDED"
     elif alpha_mode == "CUTOUT":
@@ -248,22 +250,52 @@ def _get_or_create_textured_material(
     if png_path.is_file():
         img = bpy.data.images.load(str(png_path), check_existing=True)
         tex_node = nt.nodes.new("ShaderNodeTexImage")
-        tex_node.location = (-280, 0)
+        tex_node.location = (-360, 40)
         tex_node.image = img
         tex_node.interpolation = "Closest"
         tex_node.extension = "REPEAT"
-        nt.nodes.active = tex_node
 
         nt.links.new(tex_node.outputs["Color"], bsdf.inputs["Base Color"])
-        if alpha_mode in ("CUTOUT", "BLEND") and "Alpha" in bsdf.inputs:
-            nt.links.new(tex_node.outputs["Alpha"], bsdf.inputs["Alpha"])
+        if cull_backfaces and "Alpha" in bsdf.inputs:
+            geom_node = nt.nodes.new("ShaderNodeNewGeometry")
+            geom_node.location = (-360, -240)
+            sub_node = nt.nodes.new("ShaderNodeMath")
+            sub_node.operation = "SUBTRACT"
+            sub_node.location = (-160, -220)
+            sub_node.inputs[0].default_value = 1.0
+            nt.links.new(geom_node.outputs["Backfacing"], sub_node.inputs[1])
+
+            mul_node = nt.nodes.new("ShaderNodeMath")
+            mul_node.operation = "MULTIPLY"
+            mul_node.location = (-160, -60)
+            nt.links.new(tex_node.outputs["Alpha"], mul_node.inputs[0])
+            nt.links.new(sub_node.outputs["Value"], mul_node.inputs[1])
+            nt.links.new(mul_node.outputs["Value"], bsdf.inputs["Alpha"])
         if emission > 0.0:
             if "Emission Color" in bsdf.inputs:
                 nt.links.new(tex_node.outputs["Color"], bsdf.inputs["Emission Color"])
             if "Emission Strength" in bsdf.inputs:
                 bsdf.inputs["Emission Strength"].default_value = emission
+        # Keep the image texture node active so Workbench SOLID Texture mode renders the official PNG
+        nt.nodes.active = tex_node
     else:
         bsdf.inputs["Base Color"].default_value = (fallback_rgba[0], fallback_rgba[1], fallback_rgba[2], 1.0)
+        if cull_backfaces and "Alpha" in bsdf.inputs:
+            base_alpha = float(fallback_rgba[3]) if alpha_mode == "BLEND" else 1.0
+            geom_node = nt.nodes.new("ShaderNodeNewGeometry")
+            geom_node.location = (-360, -220)
+            sub_node = nt.nodes.new("ShaderNodeMath")
+            sub_node.operation = "SUBTRACT"
+            sub_node.location = (-160, -220)
+            sub_node.inputs[0].default_value = 1.0
+            nt.links.new(geom_node.outputs["Backfacing"], sub_node.inputs[1])
+
+            mul_node = nt.nodes.new("ShaderNodeMath")
+            mul_node.operation = "MULTIPLY"
+            mul_node.location = (-160, -60)
+            mul_node.inputs[0].default_value = base_alpha
+            nt.links.new(sub_node.outputs["Value"], mul_node.inputs[1])
+            nt.links.new(mul_node.outputs["Value"], bsdf.inputs["Alpha"])
         if emission > 0.0:
             if "Emission Color" in bsdf.inputs:
                 bsdf.inputs["Emission Color"].default_value = (
@@ -276,6 +308,66 @@ def _get_or_create_textured_material(
                 bsdf.inputs["Emission Strength"].default_value = emission
 
     return mat
+
+
+def ensure_glass_backface_culling(context: bpy.types.Context | None = None) -> None:
+    """Keep backfaces of glass/cutout Offsite blocks invisible in Workbench SOLID, EEVEE, and Cycles."""
+    try:
+        materials = list(bpy.data.materials)
+    except AttributeError:
+        materials = []
+
+    for mat in materials:
+        if not mat.name.startswith("OffsiteMat_") or not mat.name.endswith(("_cutout", "_blend")):
+            continue
+        mat.use_backface_culling = True
+        if not mat.use_nodes or mat.node_tree is None:
+            continue
+        nt = mat.node_tree
+        if any(n.bl_idname == "ShaderNodeNewGeometry" for n in nt.nodes):
+            continue
+        bsdf = next((n for n in nt.nodes if n.bl_idname == "ShaderNodeBsdfPrincipled"), None)
+        if bsdf is None or "Alpha" not in bsdf.inputs:
+            continue
+        tex_node = next((n for n in nt.nodes if n.bl_idname == "ShaderNodeTexImage"), None)
+        alpha_in = bsdf.inputs["Alpha"]
+        for link in list(alpha_in.links):
+            nt.links.remove(link)
+
+        geom_node = nt.nodes.new("ShaderNodeNewGeometry")
+        geom_node.location = (-360, -240)
+        sub_node = nt.nodes.new("ShaderNodeMath")
+        sub_node.operation = "SUBTRACT"
+        sub_node.location = (-160, -220)
+        sub_node.inputs[0].default_value = 1.0
+        nt.links.new(geom_node.outputs["Backfacing"], sub_node.inputs[1])
+
+        mul_node = nt.nodes.new("ShaderNodeMath")
+        mul_node.operation = "MULTIPLY"
+        mul_node.location = (-160, -60)
+        if tex_node is not None:
+            nt.links.new(tex_node.outputs["Alpha"], mul_node.inputs[0])
+        else:
+            mul_node.inputs[0].default_value = float(mat.diffuse_color[3]) if mat.name.endswith("_blend") else 1.0
+        nt.links.new(sub_node.outputs["Value"], mul_node.inputs[1])
+        nt.links.new(mul_node.outputs["Value"], alpha_in)
+        if tex_node is not None:
+            nt.nodes.active = tex_node
+
+    screens: list[bpy.types.Screen] = []
+    if context is not None and getattr(context, "screen", None) is not None:
+        screens.append(context.screen)
+    wm = getattr(bpy.context, "window_manager", None)
+    if wm is not None:
+        for win in wm.windows:
+            if win.screen is not None and win.screen not in screens:
+                screens.append(win.screen)
+    for scr in screens:
+        for area in scr.areas:
+            if area.type == "VIEW_3D":
+                for space in area.spaces:
+                    if space.type == "VIEW_3D" and space.shading.type == "SOLID":
+                        space.shading.show_backface_culling = True
 
 
 def _add_uv_box(
@@ -506,6 +598,7 @@ def ensure_block_mesh(
         "east": ft.east,
         "west": ft.west,
     }
+    eff_alpha = "BLEND" if (bdef.shape == "GLASS" and bdef.alpha_mode == "OPAQUE") else bdef.alpha_mode
     key_to_slot: dict[str, int] = {}
     face_mats: dict[str, int] = {}
     for fkey, tkey in face_tex_keys.items():
@@ -514,7 +607,7 @@ def ensure_block_mesh(
                 tex_key=tkey,
                 fallback_rgba=bdef.color,
                 emission=bdef.emission,
-                alpha_mode=bdef.alpha_mode,
+                alpha_mode=eff_alpha,
             )
             key_to_slot[tkey] = len(mesh.materials)
             mesh.materials.append(mat)
@@ -713,6 +806,8 @@ def configure_native_blender_environment(context: bpy.types.Context, enable_snap
                         space.overlay.grid_scale = 1.0
                         if space.shading.type == "SOLID":
                             space.shading.color_type = "TEXTURE"
+                            space.shading.show_backface_culling = True
+    ensure_glass_backface_culling(context)
 
 
 def spawn_block_object(

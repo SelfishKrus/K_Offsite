@@ -308,6 +308,11 @@ class OffsiteSceneSettings(bpy.types.PropertyGroup):
         description="Group voxelized blocks into a single modifier-ready Block Group by default (Tab to edit, Ctrl+Alt+G to ungroup)",
         default=True,
     )
+    voxelize_remove_original: BoolProperty(
+        name="Remove Original Mesh",
+        description="Delete the source mesh object after voxelizing it into Bedrock blocks (Ctrl+Z to undo)",
+        default=True,
+    )
 
     # Realm Behavior Pack export settings
     pack_name: StringProperty(name="Pack Name", default="Offsite Build")
@@ -616,6 +621,7 @@ class VIEW3D_PT_offsite_tools(bpy.types.Panel):
         vox_panel.prop(settings, "voxelize_fill_interior")
         vox_panel.prop(settings, "voxelize_match_color")
         vox_panel.prop(settings, "voxelize_group_output")
+        vox_panel.prop(settings, "voxelize_remove_original")
         vox_panel.operator("offsite.voxelize_mesh", text="Voxelize Selected Mesh", icon="MESH_GRID")
 
         custom_box = layout.box()
