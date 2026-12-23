@@ -52,25 +52,30 @@ from .scene_grid import (
     is_offsite_group_object,
     populate_imported_region,
     replace_block_object_type,
+    resolve_cursor_placement_cell,
     spawn_block_object,
 )
 
 
 def _snapped_cursor_grid(scene: bpy.types.Scene) -> tuple[int, int, int]:
     cur = scene.cursor.location
-    return (round(cur.x), round(cur.y), round(cur.z))
+    return (math.floor(cur.x + 0.5), math.floor(cur.y + 0.5), math.floor(cur.z + 0.5))
 
 
 def _resolve_spawn_location(
-    scene: bpy.types.Scene,
+    context: bpy.types.Context,
     base_xyz: tuple[int, int, int] | None = None,
 ) -> tuple[int, int, int]:
-    bx, by, bz = _snapped_cursor_grid(scene) if base_xyz is None else base_xyz
-    off = scene.offsite.spawn_offset
-    return (int(bx) + int(off[0]), int(by) + int(off[1]), int(bz) + int(off[2]))
+    if base_xyz is None:
+        return resolve_cursor_placement_cell(context)
+    off = context.scene.offsite.spawn_offset
+    return (int(base_xyz[0]) + int(off[0]), int(base_xyz[1]) + int(off[1]), int(base_xyz[2]) + int(off[2]))
 
 
 def _ensure_solid_texture_shading(context: bpy.types.Context) -> None:
+    prefs = getattr(context, "preferences", None)
+    if prefs is not None and hasattr(prefs, "edit") and hasattr(prefs.edit, "use_mouse_depth_cursor"):
+        prefs.edit.use_mouse_depth_cursor = True
     if context.screen is not None:
         for area in context.screen.areas:
             if area.type == "VIEW_3D":
@@ -136,7 +141,7 @@ class OFFSITE_OT_spawn_block(bpy.types.Operator):
         bid = self.block_id.strip() or settings.active_block_id
         settings.active_block_id = bid
         _ensure_solid_texture_shading(context)
-        loc = _resolve_spawn_location(scene)
+        loc = _resolve_spawn_location(context)
         spawn_block_object(context, bid, location=loc, select=True)
         self.report({"INFO"}, f"Added {bid} at {loc}. Use native G / R / Shift+D / Alt+D.")
         return {"FINISHED"}
@@ -193,7 +198,7 @@ class OFFSITE_OT_palette_click(bpy.types.Operator):
             self.report({"INFO"}, f"Swapped {len(selected_blocks)} block(s) to {bid}.")
             return {"FINISHED"}
 
-        loc = _resolve_spawn_location(scene)
+        loc = _resolve_spawn_location(context)
         spawn_block_object(context, bid, location=loc, select=True)
         self.report({"INFO"}, f"Added {bid} at {loc}. Use native G / R / Shift+D / Alt+D.")
         return {"FINISHED"}

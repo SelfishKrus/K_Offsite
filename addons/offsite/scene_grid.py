@@ -10,6 +10,7 @@ import zlib
 import bmesh
 import bpy
 from mathutils import Matrix, Vector
+from mathutils.bvhtree import BVHTree
 
 from .asset_sync import ensure_custom_block_assets, texture_path_for_key
 from .bedrock_leveldb import ImportedMapRegion, summarize_block_entity
@@ -377,16 +378,19 @@ def ensure_rail_mesh(
     powered: bool = False,
     waterlogged: bool = False,
     rebuild: bool = False,
+    mesh_yaw_deg: int = 0,
 ) -> bpy.types.Mesh:
     """Get or build the shared 3D FLAT, 45-degree SLOPE, or CURVE official-textured rail Mesh datablock."""
     bdef = get_block_def(scene, block_id)
     v_norm = variant.upper() if variant.upper() in VARIANT_STR_TO_INT else "FLAT"
     if not can_rail_curve(block_id) and v_norm == "CURVE":
         v_norm = "FLAT"
+    yaw_norm = int(round(mesh_yaw_deg / 90.0) * 90) % 360
     is_pw = bool(powered) and (block_id != "minecraft:rail")
     wl_suffix = "_wl" if waterlogged else ""
     pw_suffix = "_pw" if is_pw else ""
-    mesh_name = f"OffsiteMesh_{sanitize_slug(bdef.block_id)}_{v_norm.lower()}{pw_suffix}{wl_suffix}"
+    yaw_suffix = f"_y{yaw_norm}" if yaw_norm else ""
+    mesh_name = f"OffsiteMesh_{sanitize_slug(bdef.block_id)}_{v_norm.lower()}{yaw_suffix}{pw_suffix}{wl_suffix}"
 
     existing = bpy.data.meshes.get(mesh_name)
     if (
@@ -420,6 +424,10 @@ def ensure_rail_mesh(
         # Shear +Z smoothly along +Y so low South edge sits at z=-0.5..-0.4375 and high North edge climbs to z=+0.5..+0.5625
         for v in bm.verts:
             v.co.z += (v.co.y + 0.5) * 1.0
+    if yaw_norm:
+        rot_m = Matrix.Rotation(math.radians(yaw_norm), 4, "Z")
+        for v in bm.verts:
+            v.co = rot_m @ v.co
     bm.normal_update()
     bm.to_mesh(mesh)
     bm.free()
@@ -665,6 +673,9 @@ def configure_native_blender_environment(context: bpy.types.Context, enable_snap
     ts.use_snap_rotate = True
     if hasattr(ts, "snap_angle_increment_3d"):
         ts.snap_angle_increment_3d = math.radians(90.0)
+    prefs = getattr(context, "preferences", None)
+    if prefs is not None and hasattr(prefs, "edit") and hasattr(prefs.edit, "use_mouse_depth_cursor"):
+        prefs.edit.use_mouse_depth_cursor = True
 
     if context.screen is not None:
         for area in context.screen.areas:
@@ -1375,6 +1386,119 @@ def collect_voxels_from_object(context: bpy.types.Context, obj: bpy.types.Object
         mod_rail_idx = {i for i, v in enumerate(voxels) if is_rail_block_id(v.block_id)}
         stitch_modifier_rails(voxels, mod_rail_idx)
     return voxels
+
+
+def resolve_cursor_placement_cell(
+    context: bpy.types.Context,
+    surface_tolerance: float = 0.06,
+) -> tuple[int, int, int]:
+    """Resolve the Minecraft-style target integer grid cell from Blender's 3D Cursor.
+
+    When the 3D Cursor sits on any exposed face of an Offsite block (including blocks created by
+    Array modifiers, Mirror modifiers, BlockGroups, or Ctrl+J), returns the adjacent voxel cell
+    across that clicked face (plus spawn_offset). Otherwise falls back to uniform half-up rounding
+    of the 3D Cursor location (plus spawn_offset).
+    """
+    scene = context.scene
+    cur = Vector(scene.cursor.location)
+    off = scene.offsite.spawn_offset
+    ox, oy, oz = int(off[0]), int(off[1]), int(off[2])
+
+    voxels = collect_placed_voxels(context)
+    occupied: set[tuple[int, int, int]] = {(v.bx, v.by, v.bz) for v in voxels}
+
+    if occupied:
+        depsgraph = context.evaluated_depsgraph_get()
+        best_key: tuple[bool, bool, float, float] | None = None
+        best_target: tuple[int, int, int] | None = None
+
+        for obj in scene.objects:
+            if obj.hide_viewport or not is_offsite_exportable_object(obj):
+                continue
+            if _is_object_in_groups_library(obj):
+                continue
+
+            eval_obj = obj.evaluated_get(depsgraph)
+            eval_mesh = eval_obj.to_mesh()
+            try:
+                if len(eval_mesh.polygons) == 0:
+                    continue
+                world_mat = eval_obj.matrix_world.copy()
+                try:
+                    inv_mat = world_mat.inverted()
+                except ValueError:
+                    continue
+
+                # Quick world AABB reject using evaluated bound_box before building BVHTree
+                bb_world = [world_mat @ Vector(c) for c in eval_obj.bound_box]
+                pad = surface_tolerance + 0.05
+                if (
+                    cur.x < min(p.x for p in bb_world) - pad
+                    or cur.x > max(p.x for p in bb_world) + pad
+                    or cur.y < min(p.y for p in bb_world) - pad
+                    or cur.y > max(p.y for p in bb_world) + pad
+                    or cur.z < min(p.z for p in bb_world) - pad
+                    or cur.z > max(p.z for p in bb_world) + pad
+                ):
+                    continue
+
+                bvh = BVHTree.FromObject(eval_obj, depsgraph)
+                inv3 = inv_mat.to_3x3()
+                nmat = inv_mat.transposed().to_3x3()
+                scale_pad = max(inv3.col[0].length, inv3.col[1].length, inv3.col[2].length, 1.0)
+                local_cur = inv_mat @ cur
+                hits = bvh.find_nearest_range(local_cur, surface_tolerance * scale_pad)
+                if not hits:
+                    continue
+
+                for loc, norm, poly_idx, _ldist in hits:
+                    wp = world_mat @ loc
+                    world_dist = (wp - cur).length
+                    if world_dist > surface_tolerance:
+                        continue
+                    wn = nmat @ norm
+                    if wn.length < 1e-6:
+                        continue
+                    wn.normalize()
+
+                    # Nudge 2% toward polygon centroid so hits on edges/seams sit strictly inside the face
+                    if 0 <= poly_idx < len(eval_mesh.polygons):
+                        p_face = world_mat @ loc.lerp(eval_mesh.polygons[poly_idx].center, 0.02)
+                    else:
+                        p_face = wp
+                    p_in = p_face - wn * 0.02
+                    b0 = (
+                        math.floor(p_in.x + 0.5),
+                        math.floor(p_in.y + 0.5),
+                        math.floor(p_in.z + 0.5),
+                    )
+
+                    ax, ay, az = abs(wn.x), abs(wn.y), abs(wn.z)
+                    if az >= ax and az >= ay:
+                        d = (0, 0, 1 if wn.z >= 0.0 else -1)
+                    elif ax >= ay:
+                        d = (1 if wn.x >= 0.0 else -1, 0, 0)
+                    else:
+                        d = (0, 1 if wn.y >= 0.0 else -1, 0)
+
+                    tgt = (b0[0] + d[0], b0[1] + d[1], b0[2] + d[2])
+                    # Prefer unoccupied target cell, then confirmed occupied source block, then closest distance, then +Z top
+                    cand_key = (tgt in occupied, b0 not in occupied, round(world_dist, 4), -float(wn.z))
+                    if best_key is None or cand_key < best_key:
+                        best_key = cand_key
+                        best_target = tgt
+            finally:
+                eval_obj.to_mesh_clear()
+
+        if best_target is not None:
+            return (best_target[0] + ox, best_target[1] + oy, best_target[2] + oz)
+
+    # Free-space fallback: uniform half-up grid rounding (+ spawn_offset)
+    return (
+        math.floor(cur.x + 0.5) + ox,
+        math.floor(cur.y + 0.5) + oy,
+        math.floor(cur.z + 0.5) + oz,
+    )
 
 
 def collect_placed_voxels(context: bpy.types.Context) -> list[PlacedVoxel]:

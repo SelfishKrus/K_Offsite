@@ -170,6 +170,7 @@ class RailNode:
     rail_dir: int = 0
     powered: bool = False
     locked: bool = False
+    is_virtual: bool = False
 
     @property
     def can_curve(self) -> bool:
@@ -217,7 +218,7 @@ class RailWorld:
         """Exact RailState.canConnectTo: True if already pointing at requester or has < 2 live mutual connections."""
         if self.has_horizontal_connection(target, requester.pos):
             return True
-        if target.locked:
+        if target.locked and not target.is_virtual:
             return False
         return len(self.active_mutual_connections(target)) < 2
 
@@ -245,7 +246,7 @@ class RailWorld:
 
     def connect_to(self, neighbor: RailNode, source: RailNode) -> None:
         """Exact 1:1 reproduction of RailState.connectTo(other)."""
-        if neighbor.locked:
+        if neighbor.locked or neighbor.is_virtual:
             return
         bx, by, bz = neighbor.pos
         conns = [
@@ -423,9 +424,122 @@ class RailWorld:
 # Live Blender Scene Synchronizer (Spawn, Move G, Duplicate Shift+D, Rotate R, Delete X, Power Switch)
 # ---------------------------------------------------------------------------
 
-# Maps scene.as_pointer() -> {obj.name: (block_id, (bx, by, bz), rail_dir, powered, locked, yaw_rad)}
-_SCENE_RAIL_SNAPSHOT: dict[int, dict[str, tuple[str, tuple[int, int, int], int, bool, bool, float]]] = {}
+# Maps scene.as_pointer() -> {obj.name: (block_id, (bx, by, bz), rail_dir, powered, locked, yaw_rad, mod_sig)}
+_SCENE_RAIL_SNAPSHOT: dict[int, dict[str, tuple[str, tuple[int, int, int], int, bool, bool, float, tuple]]] = {}
 _IS_SYNCING_RAILS: bool = False
+
+
+def _modifier_signature(obj) -> tuple:
+    if not obj.modifiers:
+        return ()
+    sig = []
+    for m in obj.modifiers:
+        if m.type == "ARRAY":
+            sig.append(
+                (
+                    "ARRAY",
+                    int(m.count),
+                    bool(m.use_relative_offset),
+                    tuple(round(float(v), 3) for v in m.relative_offset_displace),
+                    bool(m.use_constant_offset),
+                    tuple(round(float(v), 3) for v in m.constant_offset_displace),
+                    m.offset_object.name if m.offset_object else "",
+                )
+            )
+        elif m.type == "MIRROR":
+            sig.append(
+                (
+                    "MIRROR",
+                    tuple(bool(v) for v in m.use_axis),
+                    m.mirror_object.name if m.mirror_object else "",
+                )
+            )
+        else:
+            sig.append((m.type, m.name))
+    return tuple(sig)
+
+
+def _infer_array_rail_direction(obj) -> int | None:
+    """If a single rail object has an Array modifier (count >= 2), derive its live flat/sloped direction from step 0->1."""
+    if obj.offsite_block.rail_manual_lock:
+        return None
+    for m in obj.modifiers:
+        if m.type != "ARRAY" or int(m.count) < 2:
+            continue
+        step = Vector((0.0, 0.0, 0.0))
+        if m.use_constant_offset:
+            step += obj.matrix_world.to_3x3() @ Vector(m.constant_offset_displace)
+        if m.use_relative_offset:
+            # Rail base XY span is 1.0 x 1.0 (Z span is 0.0625 flat / 1.0625 sloped)
+            rel = Vector(m.relative_offset_displace)
+            local_step = Vector((rel.x * 1.0, rel.y * 1.0, rel.z * 1.0))
+            step += obj.matrix_world.to_3x3() @ local_step
+        dx, dy, dz = round(step.x), round(step.y), round(step.z)
+        if abs(dx) == 1 and dy == 0 and dz == 0:
+            return RAIL_EAST_WEST
+        if dx == 0 and abs(dy) == 1 and dz == 0:
+            return RAIL_NORTH_SOUTH
+        if (dx == 1 and dy == 0 and dz == 1) or (dx == -1 and dy == 0 and dz == -1):
+            return RAIL_ASCENDING_EAST
+        if (dx == -1 and dy == 0 and dz == 1) or (dx == 1 and dy == 0 and dz == -1):
+            return RAIL_ASCENDING_WEST
+        if (dx == 0 and dy == 1 and dz == 1) or (dx == 0 and dy == -1 and dz == -1):
+            return RAIL_ASCENDING_NORTH
+        if (dx == 0 and dy == -1 and dz == 1) or (dx == 0 and dy == 1 and dz == -1):
+            return RAIL_ASCENDING_SOUTH
+    return None
+
+
+def _collect_virtual_modifier_rail_nodes(scene, live_rail_objs: dict[str, object]) -> dict[tuple[int, int, int], RailNode]:
+    """Evaluate Array/Mirror/BlockGroup rail instances so newly placed rails connect seamlessly to modifier tracks."""
+    import bpy
+
+    from .nbt_le import TagByte, TagInt
+    from .scene_grid import (
+        _is_object_in_groups_library,
+        collect_voxels_from_object,
+        is_offsite_group_object,
+    )
+
+    virtual_nodes: dict[tuple[int, int, int], RailNode] = {}
+    ctx = bpy.context
+    if ctx is None or ctx.scene != scene:
+        return virtual_nodes
+
+    mod_sources: list[object] = []
+    for obj in scene.objects:
+        if obj.hide_viewport or _is_object_in_groups_library(obj):
+            continue
+        if is_offsite_group_object(obj) or (obj.name in live_rail_objs and len(obj.modifiers) > 0):
+            mod_sources.append(obj)
+
+    for obj in mod_sources:
+        try:
+            voxels = collect_voxels_from_object(ctx, obj)
+        except Exception:
+            continue
+        base_pos = (round(obj.location.x), round(obj.location.y), round(obj.location.z))
+        for v in voxels:
+            if not is_rail_block_id(v.block_id):
+                continue
+            pos = (v.bx, v.by, v.bz)
+            if pos == base_pos and obj.name in live_rail_objs:
+                continue  # Base object itself is already tracked in live_rail_objs
+            rdir = 0
+            pw = False
+            if "rail_direction" in v.states and isinstance(v.states["rail_direction"], TagInt):
+                rdir = int(v.states["rail_direction"].value)
+            if "rail_data_bit" in v.states and isinstance(v.states["rail_data_bit"], TagByte):
+                pw = bool(v.states["rail_data_bit"].value)
+            virtual_nodes[pos] = RailNode(
+                pos=pos,
+                block_id=v.block_id,
+                rail_dir=rdir,
+                powered=pw,
+                locked=True,
+                is_virtual=True,
+            )
+    return virtual_nodes
 
 
 def _angle_diff(a: float, b: float) -> float:
@@ -437,7 +551,14 @@ def _preferred_flat_from_yaw(yaw: float) -> int:
     return RAIL_NORTH_SOUTH if abs(math.cos(yaw)) >= abs(math.sin(yaw)) else RAIL_EAST_WEST
 
 
-def apply_rail_visual(scene, obj, rail_dir: int, powered: bool, clear_stale_raw: bool = True) -> None:
+def apply_rail_visual(
+    scene,
+    obj,
+    rail_dir: int,
+    powered: bool,
+    clear_stale_raw: bool = True,
+    preserve_object_rotation: bool = False,
+) -> None:
     """Sync a Blender rail object's Offsite props, 3D FLAT/SLOPE/CURVE mesh, and Euler yaw."""
     from .scene_grid import ensure_rail_mesh, get_object_block_id, get_object_waterlogged
 
@@ -446,7 +567,15 @@ def apply_rail_visual(scene, obj, rail_dir: int, powered: bool, clear_stale_raw:
         rail_dir = RAIL_NORTH_SOUTH
     variant, euler = rail_direction_to_variant_and_euler(rail_dir)
     wl = get_object_waterlogged(obj)
-    target_mesh = ensure_rail_mesh(scene, bid, variant=variant, powered=powered, waterlogged=wl)
+
+    if preserve_object_rotation:
+        # Bake the yaw delta into local mesh space so Array modifier local offsets never swing!
+        rel_yaw_deg = int(round(math.degrees(euler[2] - float(obj.rotation_euler.z)) / 90.0) * 90) % 360
+        target_mesh = ensure_rail_mesh(
+            scene, bid, variant=variant, powered=powered, waterlogged=wl, mesh_yaw_deg=rel_yaw_deg
+        )
+    else:
+        target_mesh = ensure_rail_mesh(scene, bid, variant=variant, powered=powered, waterlogged=wl, mesh_yaw_deg=0)
 
     props = obj.offsite_block
     changed = (props.rail_direction != rail_dir) or (bool(props.rail_powered) != bool(powered))
@@ -456,12 +585,13 @@ def apply_rail_visual(scene, obj, rail_dir: int, powered: bool, clear_stale_raw:
         props.rail_powered = bool(powered)
     if obj.data != target_mesh:
         obj.data = target_mesh
-    if (
-        abs(obj.rotation_euler.x - euler[0]) > 1e-4
-        or abs(obj.rotation_euler.y - euler[1]) > 1e-4
-        or _angle_diff(obj.rotation_euler.z, euler[2]) > 1e-4
-    ):
-        obj.rotation_euler = euler
+    if not preserve_object_rotation:
+        if (
+            abs(obj.rotation_euler.x - euler[0]) > 1e-4
+            or abs(obj.rotation_euler.y - euler[1]) > 1e-4
+            or _angle_diff(obj.rotation_euler.z, euler[2]) > 1e-4
+        ):
+            obj.rotation_euler = euler
     if changed and clear_stale_raw and props.raw_states_b64:
         props.raw_states_b64 = ""
 
@@ -505,7 +635,7 @@ def sync_scene_rails(
                 pw = bool(obj.offsite_block.rail_powered)
                 lk = bool(obj.offsite_block.rail_manual_lock)
                 apply_rail_visual(scene, obj, rdir, pw, clear_stale_raw=False)
-                new_snap[name] = (bid, pos, rdir, pw, lk, float(obj.rotation_euler.z))
+                new_snap[name] = (bid, pos, rdir, pw, lk, float(obj.rotation_euler.z), _modifier_signature(obj))
             _SCENE_RAIL_SNAPSHOT[sc_key] = new_snap
             return
 
@@ -514,12 +644,15 @@ def sync_scene_rails(
         changed_order: list[tuple[str, int | None]] = []  # (obj_name, preferred_flat_dir)
         touched_names = {o.name for o in (newly_touched or []) if o is not None}
 
-        for old_name, (_old_bid, old_pos, _old_dir, _old_pw, _old_lk, _old_yaw) in prev_snap.items():
+        for old_name, old_entry in prev_snap.items():
+            old_pos = old_entry[1]
             if old_name not in live_objs:
                 vacated_positions.append(old_pos)
 
         pos_to_obj: dict[tuple[int, int, int], object] = {}
         nodes: dict[tuple[int, int, int], RailNode] = {}
+        array_oriented_objs: set[str] = set()
+
         for name, obj in live_objs.items():
             bid = get_object_block_id(obj)
             pos = (round(obj.location.x), round(obj.location.y), round(obj.location.z))
@@ -527,28 +660,50 @@ def sync_scene_rails(
             pw = bool(obj.offsite_block.rail_powered)
             lk = bool(obj.offsite_block.rail_manual_lock)
             yaw = float(obj.rotation_euler.z)
+            msig = _modifier_signature(obj)
+
+            # Auto-orient single rail objects that have an active Array modifier (count >= 2)
+            # preserving object rotation_euler so the Array local offset axis never swings!
+            arr_dir = _infer_array_rail_direction(obj) if obj.modifiers else None
+            if arr_dir is not None:
+                apply_rail_visual(scene, obj, arr_dir, pw, clear_stale_raw=True, preserve_object_rotation=True)
+                rdir = arr_dir
+                yaw = float(obj.rotation_euler.z)
+                array_oriented_objs.add(name)
 
             prev = prev_snap.get(name)
             if prev is None:
-                # Newly spawned or duplicated (Shift+D / Alt+D) rail
                 pref = _preferred_flat_from_yaw(yaw) if abs(yaw) > 1e-3 else RAIL_NORTH_SOUTH
                 changed_order.append((name, pref))
             else:
-                old_bid, old_pos, old_dir, old_pw, old_lk, old_yaw = prev
+                old_bid, old_pos, old_dir, old_pw, old_lk, old_yaw = prev[:6]
+                old_msig = prev[6] if len(prev) > 6 else ()
                 if old_pos != pos:
                     vacated_positions.append(old_pos)
                     changed_order.append((name, _preferred_flat_from_yaw(yaw)))
-                elif old_bid != bid or old_pw != pw or (old_lk and not lk) or name in touched_names:
+                elif old_bid != bid or old_pw != pw or (old_lk and not lk) or old_msig != msig or name in touched_names:
                     changed_order.append((name, None))
-                elif _angle_diff(yaw, old_yaw) > 0.25 and not lk:
-                    # User explicitly rotated this rail with native Blender R key!
+                elif _angle_diff(yaw, old_yaw) > 0.25 and not lk and name not in array_oriented_objs:
                     changed_order.append((name, _preferred_flat_from_yaw(yaw)))
 
             pos_to_obj[pos] = obj
-            nodes[pos] = RailNode(pos=pos, block_id=bid, rail_dir=rdir, powered=pw, locked=lk)
+            nodes[pos] = RailNode(
+                pos=pos,
+                block_id=bid,
+                rail_dir=rdir,
+                powered=pw,
+                locked=lk or (name in array_oriented_objs),
+                is_virtual=(name in array_oriented_objs),
+            )
 
         if not vacated_positions and not changed_order:
             return
+
+        # Inject modifier-generated (Array/Mirror/BlockGroup) virtual rail cells into RailWorld
+        virtual_nodes = _collect_virtual_modifier_rail_nodes(scene, live_objs)
+        for vpos, vnode in virtual_nodes.items():
+            if vpos not in nodes:
+                nodes[vpos] = vnode
 
         world = RailWorld(nodes)
 
@@ -559,6 +714,8 @@ def sync_scene_rails(
 
         # 2. Run 1:1 RailState.place() on every newly placed, moved, rotated, or power-switched rail
         for name, pref in changed_order:
+            if name in array_oriented_objs:
+                continue
             obj = live_objs.get(name)
             if obj is None:
                 continue
@@ -568,20 +725,28 @@ def sync_scene_rails(
                 continue
             world.place_rail(pos, powered=node.powered, preferred_flat_dir=pref)
 
-        # 3. Apply all updated rail directions, meshes, and Eulers back to Blender objects
-        new_snap: dict[str, tuple[str, tuple[int, int, int], int, bool, bool, float]] = {}
+        # 3. Apply all updated rail directions, meshes, and Eulers back to real Blender rail objects
+        new_snap: dict[str, tuple[str, tuple[int, int, int], int, bool, bool, float, tuple]] = {}
         for pos, node in world.rails.items():
             obj = pos_to_obj.get(pos)
             if obj is None:
                 continue
-            apply_rail_visual(scene, obj, node.rail_dir, node.powered, clear_stale_raw=True)
+            apply_rail_visual(
+                scene,
+                obj,
+                node.rail_dir,
+                node.powered,
+                clear_stale_raw=True,
+                preserve_object_rotation=(obj.name in array_oriented_objs),
+            )
             new_snap[obj.name] = (
                 node.block_id,
                 pos,
                 node.rail_dir,
                 node.powered,
-                node.locked,
+                bool(obj.offsite_block.rail_manual_lock),
                 float(obj.rotation_euler.z),
+                _modifier_signature(obj),
             )
         _SCENE_RAIL_SNAPSHOT[sc_key] = new_snap
     finally:
@@ -628,9 +793,9 @@ def stitch_modifier_rails(placed: list, modifier_rail_indices: set[int]) -> None
             rdir = int(v.states["rail_direction"].value)
         if "rail_data_bit" in v.states and isinstance(v.states["rail_data_bit"], TagByte):
             pw = bool(v.states["rail_data_bit"].value)
-        # Keep hand-placed rails and already-curved/sloped mirrored rails locked; stitch flat modifier rails
+        # Keep hand-placed rails and already-curved (6..9) mirrored rails locked; stitch flat/sloped modifier runs
         is_mod = i in modifier_rail_indices
-        locked = (not is_mod) or (rdir >= 2)
+        locked = (not is_mod) or (rdir >= 6)
         nodes[pos] = RailNode(pos=pos, block_id=v.block_id, rail_dir=rdir, powered=pw, locked=locked)
         idx_by_pos[pos] = i
 
@@ -638,13 +803,30 @@ def stitch_modifier_rails(placed: list, modifier_rail_indices: set[int]) -> None
         return
 
     world = RailWorld(nodes)
-    # Process modifier-generated rails in spatial order (mimicking laying track along the Array direction)
+    # Process modifier-generated rails in spatial order (only re-solving those adjacent to another rail)
     mod_positions = sorted(
         (pos for pos, idx in idx_by_pos.items() if idx in modifier_rail_indices and not nodes[pos].locked),
         key=lambda p: (p[2], p[0], p[1]),
     )
     for pos in mod_positions:
-        world.place_rail(pos, powered=world.rails[pos].powered)
+        bx, by, bz = pos
+        has_adj = any(
+            world.find_rail_in_column(bx + dx, by + dy, bz) is not None
+            for dx, dy in (DIR_NORTH, DIR_SOUTH, DIR_WEST, DIR_EAST)
+        )
+        if has_adj:
+            world.place_rail(pos, powered=world.rails[pos].powered)
+
+    # Also allow adjacent hand-placed rails to curve/connect open (< 2 connections) Array endpoints on export!
+    for pos, idx in idx_by_pos.items():
+        if idx in modifier_rail_indices:
+            continue
+        hand_node = world.rails[pos]
+        for cx, cy, _cz in connections_for_direction(pos, hand_node.rail_dir):
+            nbr = world.find_rail_in_column(cx, cy, pos[2])
+            if nbr is not None and idx_by_pos.get(nbr.pos) in modifier_rail_indices and not nbr.locked:
+                if world.can_connect_to(nbr, hand_node):
+                    world.connect_to(nbr, hand_node)
 
     for pos, node in world.rails.items():
         i = idx_by_pos[pos]
