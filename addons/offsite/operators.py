@@ -545,19 +545,22 @@ class OFFSITE_OT_voxelize_mesh(bpy.types.Operator):
         scene = context.scene
         settings = scene.offsite
         source_obj = context.active_object
-        if source_obj is None or source_obj.type != "MESH" or is_offsite_block_object(source_obj):
+        if source_obj is None or source_obj.type != "MESH" or is_offsite_exportable_object(source_obj):
             self.report({"ERROR"}, "Select a standard Blender Mesh object to voxelize.")
             return {"CANCELLED"}
 
+        if is_group_edit_active(scene):
+            exit_group_edit_mode(context)
+
         build_col = ensure_build_collection(scene)
-        vox_col = bpy.data.collections.new(f"Offsite_Vox_{source_obj.name}")
-        build_col.children.link(vox_col)
 
         depsgraph = context.evaluated_depsgraph_get()
         eval_obj = source_obj.evaluated_get(depsgraph)
         world_mat = eval_obj.matrix_world.copy()
         eval_mesh = eval_obj.to_mesh()
         added = 0
+        group_output = bool(settings.voxelize_group_output)
+        group_host: bpy.types.Object | None = None
         try:
             if len(eval_mesh.vertices) == 0 or len(eval_mesh.polygons) == 0:
                 self.report({"WARNING"}, f"Mesh '{source_obj.name}' has no polygons to voxelize.")
@@ -774,20 +777,57 @@ class OFFSITE_OT_voxelize_mesh(bpy.types.Operator):
                     )
                 }
 
-            for (gx, gy, gz), pidx in sorted(occupied_cells.items()):
-                spawn_block_object(
-                    context,
-                    block_for_poly(pidx),
-                    location=(round(gx + ox, 4), round(gy + oy, 4), round(gz + oz, 4)),
-                    collection=vox_col,
-                    select=False,
-                )
-                added += 1
+            if not occupied_cells:
+                self.report({"WARNING"}, f"No occupied voxel cells found for '{source_obj.name}'.")
+                return {"CANCELLED"}
+
+            if group_output:
+                tmp_col = bpy.data.collections.new("_OffsiteVoxTmp")
+                spawned_objs: list[bpy.types.Object] = []
+                try:
+                    for (gx, gy, gz), pidx in sorted(occupied_cells.items()):
+                        obj = spawn_block_object(
+                            context,
+                            block_for_poly(pidx),
+                            location=(round(gx + ox, 4), round(gy + oy, 4), round(gz + oz, 4)),
+                            collection=tmp_col,
+                            select=False,
+                            sync_rails=False,
+                        )
+                        spawned_objs.append(obj)
+                        added += 1
+                    group_host = create_native_block_group(
+                        context,
+                        spawned_objs,
+                        group_name=f"Vox_{source_obj.name}",
+                    )
+                finally:
+                    bpy.data.collections.remove(tmp_col)
+            else:
+                vox_col = bpy.data.collections.new(f"Offsite_Vox_{source_obj.name}")
+                build_col.children.link(vox_col)
+                for (gx, gy, gz), pidx in sorted(occupied_cells.items()):
+                    spawn_block_object(
+                        context,
+                        block_for_poly(pidx),
+                        location=(round(gx + ox, 4), round(gy + oy, 4), round(gz + oz, 4)),
+                        collection=vox_col,
+                        select=False,
+                        sync_rails=False,
+                    )
+                    added += 1
         finally:
             eval_obj.to_mesh_clear()
 
         mode_lbl = "boundary-aligned" if settings.voxelize_from_boundary else "center-grid"
-        self.report({"INFO"}, f"Voxelized '{source_obj.name}' ({mode_lbl}) into {added} selectable Bedrock block(s).")
+        if group_host is not None:
+            self.report(
+                {"INFO"},
+                f"Voxelized '{source_obj.name}' ({mode_lbl}) into Block Group '{group_host.name}' ({added} block(s)). "
+                "Press Tab to edit or Ctrl+Alt+G to ungroup.",
+            )
+        else:
+            self.report({"INFO"}, f"Voxelized '{source_obj.name}' ({mode_lbl}) into {added} selectable Bedrock block(s).")
         return {"FINISHED"}
 
 
