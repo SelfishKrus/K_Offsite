@@ -59,6 +59,7 @@ from .rail_logic import (
     rail_direction_to_variant_and_euler,
     stitch_modifier_rails,
     suppress_rail_sync,
+    sync_collection_rails,
     sync_scene_rails,
 )
 
@@ -950,6 +951,7 @@ def replace_block_object_type(
     obj: bpy.types.Object,
     new_block_id: str,
     sync_glass: bool = True,
+    sync_rails: bool = True,
 ) -> None:
     """Swap an existing Offsite block object's mesh & block_id while preserving transforms & clearing stale NBT."""
     old_id = get_object_block_id(obj)
@@ -971,10 +973,182 @@ def replace_block_object_type(
         props.block_entity_b64 = ""
         props.block_entity_summary = ""
     obj["offsite_block_id"] = new_block_id
-    if is_rail_block_id(new_block_id) or is_rail_block_id(old_id):
+    if sync_rails and (is_rail_block_id(new_block_id) or is_rail_block_id(old_id)):
         sync_scene_rails(scene, newly_touched=[obj])
     if sync_glass and (is_connected_glass_block(scene, new_block_id) or is_connected_glass_block(scene, old_id)):
         sync_scene_glass(scene, force=True)
+
+
+def _fork_group_collection_for_hosts(
+    context: bpy.types.Context,
+    sub_col: bpy.types.Collection,
+    hosts_to_fork: list[bpy.types.Object],
+) -> bpy.types.Collection:
+    """Copy-on-write fork a shared OffsiteGroup_XX collection & Geometry Nodes tree for selected duplicate hosts."""
+    scene = context.scene
+    groups_root = ensure_groups_collection(scene, context.view_layer)
+
+    idx = 1
+    while bpy.data.collections.get(f"OffsiteGroup_{idx:02d}") is not None:
+        idx += 1
+    new_sub_col = bpy.data.collections.new(f"OffsiteGroup_{idx:02d}")
+    groups_root.children.link(new_sub_col)
+
+    for member in list(sub_col.objects):
+        dup = member.copy()
+        if dup.data is not None and is_offsite_block_object(dup):
+            bid = get_object_block_id(dup)
+            n_canon, _, _, _ = _get_canonical_shape_geom(get_block_def(scene, bid).shape)
+            if len(dup.data.vertices) > n_canon:
+                dup.data = dup.data.copy()
+        new_sub_col.objects.link(dup)
+
+    if not is_group_edit_active(scene):
+        lc = _find_layer_collection(context.view_layer.layer_collection, GROUPS_COLLECTION)
+        if lc is not None:
+            lc.exclude = True
+
+    copied_ng_map: dict[int, bpy.types.NodeTree] = {}
+    for host in hosts_to_fork:
+        host.offsite_block.group_collection_name = new_sub_col.name
+        mod = host.modifiers.get("OffsiteGroupSource")
+        if mod is None or mod.type != "NODES":
+            mod = next((m for m in host.modifiers if m.type == "NODES" and getattr(m, "node_group", None)), None)
+        if mod is not None and getattr(mod, "node_group", None) is not None:
+            orig_ng = mod.node_group
+            key = orig_ng.as_pointer()
+            new_ng = copied_ng_map.get(key)
+            if new_ng is None:
+                new_ng = orig_ng.copy()
+                for node in new_ng.nodes:
+                    if node.bl_idname == "GeometryNodeCollectionInfo":
+                        node.inputs["Collection"].default_value = new_sub_col
+                        break
+                copied_ng_map[key] = new_ng
+            mod.node_group = new_ng
+
+    return new_sub_col
+
+
+def replace_selected_offsite_objects(
+    context: bpy.types.Context,
+    targets: list[bpy.types.Object],
+    new_block_id: str,
+) -> tuple[int, int, int]:
+    """Swap selected Offsite blocks and BlockGroups to new_block_id, preserving transforms, modifiers, rails, & glass.
+
+    Returns (direct_block_count, group_count, swapped_group_member_block_count).
+    """
+    scene = context.scene
+    valid_targets = [o for o in targets if is_offsite_exportable_object(o)]
+    if not valid_targets:
+        return 0, 0, 0
+
+    direct_blocks = [o for o in valid_targets if is_offsite_block_object(o)]
+    top_groups = [o for o in valid_targets if is_offsite_group_object(o)]
+    active_before = context.view_layer.objects.active
+
+    # If swapping closed/top-level BlockGroups while Tab edit mode is open, commit edit mode first so local coords match
+    if top_groups and is_group_edit_active(scene):
+        exit_group_edit_mode(context)
+
+    swapping_hosts: set[bpy.types.Object] = set(top_groups)
+    ordered_hosts: list[bpy.types.Object] = list(top_groups)
+    pending_hosts: list[bpy.types.Object] = list(top_groups)
+    processed_cols: set[str] = set()
+    swapped_group_blocks = 0
+    any_rail_change = False
+    touched_direct_rails: list[bpy.types.Object] = []
+
+    with suppress_glass_sync():
+        # 1. BFS across top-level and nested BlockGroups (with copy-on-write isolation for Shift+D duplicates)
+        while pending_hosts:
+            by_col: dict[str, list[bpy.types.Object]] = {}
+            for h in pending_hosts:
+                cname = str(h.offsite_block.group_collection_name or "")
+                if cname:
+                    by_col.setdefault(cname, []).append(h)
+            pending_hosts = []
+
+            all_live_groups = [o for o in bpy.data.objects if o.users > 0 and is_offsite_group_object(o)]
+            for col_name, col_hosts in by_col.items():
+                sub_col = bpy.data.collections.get(col_name)
+                if sub_col is None:
+                    continue
+                has_external_user = any(
+                    o not in swapping_hosts and o.offsite_block.group_collection_name == col_name
+                    for o in all_live_groups
+                )
+                if has_external_user:
+                    sub_col = _fork_group_collection_for_hosts(context, sub_col, col_hosts)
+                    col_name = sub_col.name
+                if col_name in processed_cols:
+                    continue
+                processed_cols.add(col_name)
+
+                col_had_rail = False
+                for member in list(sub_col.objects):
+                    if is_offsite_block_object(member):
+                        old_bid = get_object_block_id(member)
+                        if is_rail_block_id(old_bid) or is_rail_block_id(new_block_id):
+                            col_had_rail = True
+                            any_rail_change = True
+                        replace_block_object_type(
+                            scene,
+                            member,
+                            new_block_id,
+                            sync_glass=False,
+                            sync_rails=False,
+                        )
+                        member.update_tag(refresh={"OBJECT", "DATA"})
+                        swapped_group_blocks += 1
+                    elif is_offsite_group_object(member) and member not in swapping_hosts:
+                        swapping_hosts.add(member)
+                        ordered_hosts.append(member)
+                        pending_hosts.append(member)
+
+                if is_rail_block_id(new_block_id) and col_had_rail:
+                    sync_collection_rails(scene, sub_col)
+
+        # 2. Swap directly selected single Offsite block objects (including unlocked blocks inside Tab edit mode)
+        for obj in direct_blocks:
+            old_bid = get_object_block_id(obj)
+            if is_rail_block_id(old_bid) or is_rail_block_id(new_block_id):
+                any_rail_change = True
+                touched_direct_rails.append(obj)
+            replace_block_object_type(
+                scene,
+                obj,
+                new_block_id,
+                sync_glass=False,
+                sync_rails=False,
+            )
+
+        # 3. Sync OffsiteGlassCull modifier & depsgraph tags on all swapped BlockGroups (children before parents)
+        for h in reversed(ordered_hosts):
+            if group_has_connected_glass(scene, h):
+                ensure_object_glass_cull_modifier(h)
+            else:
+                remove_object_glass_cull_modifier(h)
+            h.update_tag(refresh={"OBJECT", "DATA"})
+
+    if any_rail_change:
+        sync_scene_rails(scene, newly_touched=touched_direct_rails or None)
+    sync_scene_glass(scene, force=True)
+
+    # Restore user selection on valid targets (especially if Tab edit mode exited cleanly)
+    for o in list(context.selected_objects):
+        if o not in valid_targets:
+            o.select_set(False)
+    for o in valid_targets:
+        if o.name in scene.objects and not o.hide_select:
+            o.select_set(True)
+    if active_before is not None and active_before in valid_targets and active_before.name in scene.objects:
+        context.view_layer.objects.active = active_before
+    elif valid_targets and valid_targets[0].name in scene.objects:
+        context.view_layer.objects.active = valid_targets[0]
+
+    return len(direct_blocks), len(top_groups), swapped_group_blocks
 
 
 def count_offsite_blocks(scene: bpy.types.Scene) -> int:

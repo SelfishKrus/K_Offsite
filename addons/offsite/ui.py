@@ -51,7 +51,7 @@ _EMPTY_SPACE_ITEMS = [
 
 _CLICK_ACTION_ITEMS = [
     ("ADD", "Add", "Clicking a block icon adds it at the 3D Cursor (native Shift+A workflow)", "ADD", 0),
-    ("REPLACE", "Swap", "Clicking a block icon swaps all selected Offsite blocks to that type", "UV_SYNC_SELECT", 1),
+    ("REPLACE", "Swap", "Clicking a block icon swaps all selected Offsite blocks and Block Groups to that type", "UV_SYNC_SELECT", 1),
 ]
 
 _IMPORT_SOURCE_ITEMS = [

@@ -780,6 +780,48 @@ def clear_rail_snapshot(scene=None) -> None:
         _SCENE_RAIL_SNAPSHOT.pop(scene.as_pointer(), None)
 
 
+def sync_collection_rails(scene, sub_col) -> None:
+    """Solve 1:1 Minecraft RailState connections among rail members inside a BlockGroup source collection."""
+    if scene is None or sub_col is None:
+        return
+
+    from .scene_grid import get_object_block_id, grid_round, is_offsite_block_object
+
+    pos_to_obj: dict[tuple[int, int, int], object] = {}
+    nodes: dict[tuple[int, int, int], RailNode] = {}
+    for member in sub_col.objects:
+        if not is_offsite_block_object(member):
+            continue
+        bid = get_object_block_id(member)
+        if not is_rail_block_id(bid):
+            continue
+        pos = (grid_round(member.location.x), grid_round(member.location.y), grid_round(member.location.z))
+        rdir = int(member.offsite_block.rail_direction)
+        if not can_rail_curve(bid) and rdir > 5:
+            rdir = RAIL_NORTH_SOUTH
+        pw = bool(member.offsite_block.rail_powered)
+        lk = bool(member.offsite_block.rail_manual_lock)
+        pos_to_obj[pos] = member
+        nodes[pos] = RailNode(pos=pos, block_id=bid, rail_dir=rdir, powered=pw, locked=lk)
+
+    if not nodes:
+        return
+
+    world = RailWorld(nodes)
+    with suppress_rail_sync():
+        for pos in sorted(world.rails.keys(), key=lambda p: (p[2], p[0], p[1])):
+            node = world.rails[pos]
+            obj = pos_to_obj[pos]
+            yaw = float(obj.rotation_euler.z)
+            pref = _preferred_flat_from_yaw(yaw) if abs(yaw) > 1e-3 else RAIL_NORTH_SOUTH
+            world.place_rail(pos, powered=node.powered, preferred_flat_dir=pref)
+
+        for pos, node in world.rails.items():
+            obj = pos_to_obj.get(pos)
+            if obj is not None:
+                apply_rail_visual(scene, obj, node.rail_dir, node.powered, clear_stale_raw=True)
+
+
 def stitch_modifier_rails(placed: list, modifier_rail_indices: set[int]) -> None:
     """Run 1:1 RailWorld stitching on modifier-generated (e.g. Array) rail voxels so ramps & runs connect."""
     if not modifier_rail_indices:

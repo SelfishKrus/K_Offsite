@@ -2,7 +2,7 @@
 
 > **中文用户请阅读**：📖 [**中文用户手册（含 3 段操作演示视频与步骤截图）**](docs/USER_MANUAL_CN.md)
 
-**Offsite** (`v0.6.6`) is a Blender 4.2+ / 5.2+ Extension for **Minecraft Bedrock Edition & Realms**: build from scratch using **646 official Bedrock 1.26.70 architecture & railroad blocks** with **official Minecraft textures**, an **image-led icon palette**, **Minecraft-style 3D Cursor surface placement**, **1:1 Minecraft rail connection logic**, and **100% native Blender object & modifier workflows**, or **import any coordinate range from a Bedrock / Realm map into Blender**, edit it natively, and **export it back to replace edited & deleted blocks** while **restoring special container & BlockEntity states** (chests with items & enchantments, double chests, barrels, shulker boxes, furnaces, hoppers, signs, rails, and waterlogged states).
+**Offsite** (`v0.6.7`) is a Blender 4.2+ / 5.2+ Extension for **Minecraft Bedrock Edition & Realms**: build from scratch using **646 official Bedrock 1.26.70 architecture & railroad blocks** with **official Minecraft textures**, an **image-led icon palette**, **Minecraft-style 3D Cursor surface placement**, **1:1 Minecraft rail connection logic**, and **100% native Blender object & modifier workflows**, or **import any coordinate range from a Bedrock / Realm map into Blender**, edit it natively, and **export it back to replace edited & deleted blocks** while **restoring special container & BlockEntity states** (chests with items & enchantments, double chests, barrels, shulker boxes, furnaces, hoppers, signs, rails, and waterlogged states).
 
 ![Offsite Official Icon Palette & Native Textured Blocks](docs/images/01_palette_ui.png)
 
@@ -19,7 +19,7 @@
   - Includes a decimal-precision **`Spawn Offset (X, Y, Z)`** (supporting fractional values such as `0.5`, `-0.5`, `0.25`, or `0.125`) right under `Add Block` to offset newly spawned blocks, starter pavilions, and voxelized meshes directly from the 3D Cursor while keeping 3D Cursor surface placement, `Array` modifiers, rail connections, and export aligned.
 - **100% Native Blender Workflow, Block Groups & Modifier Support**
   - Every placed or imported block is a real selectable Blender object sharing a lightweight linked textured `Mesh` datablock inside `Offsite_Build`, using native **`G`**, **`R`**, **`Shift+D` / `Alt+D`**, **`X`**, and **`Ctrl+Z`**.
-  - **Native Block Groups (`Ctrl + G` / `Tab` / `Ctrl + Alt + G`)**: Press **`Ctrl + G`** on selected Offsite blocks to group them into a native Blender **Collection + Geometry Nodes Mesh host** (`BlockGroup`) that accepts **`Array`**, **`Mirror`**, **`Curve`**, **`Lattice`**, and **`Simple Deform`** modifiers; press **`Tab`** to enter/exit **in-place source editing** right at the group's world location (with live wireframe modifier preview and automatic insertion of newly added blocks), and **`Ctrl + Alt + G`** to **Ungroup / Bake** (all 3 shortcuts pass through untouched for non-Offsite Blender objects).
+  - **Native Block Groups (`Ctrl + G` / `Tab` / `Ctrl + Alt + G`)**: Press **`Ctrl + G`** on selected Offsite blocks to group them into a native Blender **Collection + Geometry Nodes Mesh host** (`BlockGroup`) that accepts **`Array`**, **`Mirror`**, **`Curve`**, **`Lattice`**, and **`Simple Deform`** modifiers; press **`Tab`** to enter/exit **in-place source editing** right at the group's world location (with live wireframe modifier preview and automatic insertion of newly added blocks), use **`Swap Selected`** directly on `BlockGroup`s (preserving modifiers, member orientations, `Shift+D` duplicate isolation, rail connections, and connected-glass culling), and press **`Ctrl + Alt + G`** to **Ungroup / Bake** (all 3 shortcuts pass through untouched for non-Offsite Blender objects).
   - **Precision Mesh Voxelizer (`Voxelize from Boundary` & Center-Grid)**: Uses world-space `3×3×3` sub-voxel volume sampling, thin-sheet fallback, and 6-neighbor shell hollowing to preserve exact `1 m` wall thickness, hollow rooms, doorways, and `3×3×3 m` dimensions without inner-wall bloat—automatically grouped into a selected modifier-ready **`BlockGroup`** and removing the original source mesh by default (`Group Result` & `Remove Original Mesh` toggles; `Ctrl + Z` restores the original mesh).
 - **Minecraft Bedrock & Realm Coordinate-Range Map Import (`From..To`)**
   - Pure-Python Mojang LevelDB reader (supports `CURRENT`/`MANIFEST`, SSTable `.ldb` Index-filtered blocks with raw-deflate/zlib decompression, `.log` WAL overlay, SubChunk `v8/v9`, and BlockEntity `0x31` NBT).
@@ -40,7 +40,7 @@ K_Offsite/
 │   ├── images/                          # 5 live Blender 5.2 UI screenshots
 │   └── videos/                          # 3 recorded 720p H.264 MP4 tutorials (with CN subtitles)
 ├── addons/
-│   └── offsite/                         # Blender 4.2+ / 5.2+ Extension Add-on (v0.6.6)
+│   └── offsite/                         # Blender 4.2+ / 5.2+ Extension Add-on (v0.6.7)
 │       ├── blender_manifest.toml        # Blender Extension manifest
 │       ├── __init__.py                  # Extension registration, Shift+A hook & rail/glass sync
 │       ├── catalog.py                   # 646 Bedrock 1.26.70 architecture & rail blocks
@@ -71,13 +71,13 @@ K_Offsite/
 ### Option 1: Build & Auto-Install via PowerShell (Blender 4.2+ / 5.2+)
 ```powershell
 blender --command extension build --source-dir addons/offsite --output-dir dist
-blender --command extension install-file -r user_default -e dist/offsite-0.6.6.zip
+blender --command extension install-file -r user_default -e dist/offsite-0.6.7.zip
 ```
 
 ### Option 2: Install from Disk in Blender UI
-1. Build `dist/offsite-0.6.6.zip` (or download from releases).
+1. Build `dist/offsite-0.6.7.zip` (or download from releases).
 2. In Blender, open **Edit → Preferences → Get Extensions**.
-3. Click the top-right dropdown (`⌄`) → **Install from Disk...** and choose `dist/offsite-0.6.6.zip`.
+3. Click the top-right dropdown (`⌄`) → **Install from Disk...** and choose `dist/offsite-0.6.7.zip`.
 
 ---
 
@@ -86,7 +86,7 @@ blender --command extension install-file -r user_default -e dist/offsite-0.6.6.z
 ### 1. Build with Official Textures, Native Block Groups & Modifiers
 Open **3D Viewport Sidebar (`N`) → Offsite** (or press **`Shift + A → Offsite Bedrock Block`**):
 1. Click **`1m / 90°`** (or **Init**) to configure `1.0 m` absolute grid snap, `90°` rotation snap, and Solid Texture display.
-2. Click any official Minecraft icon to **select** that block (does not spawn automatically), optionally adjust **`Spawn Offset (X, Y, Z)`**, and click **`Add Block`** to spawn it (or **`Swap Selected`** to swap selected blocks in-place).
+2. Click any official Minecraft icon to **select** that block (does not spawn automatically), optionally adjust **`Spawn Offset (X, Y, Z)`**, and click **`Add Block`** to spawn it (or **`Swap Selected`** to swap selected blocks or `BlockGroup`s in-place while keeping modifiers and glass culling intact).
 3. Select multiple Offsite blocks and press **`Ctrl + G`** (or click **`Group Selected`**) to group them and stack native Blender **`Array`**, **`Mirror`**, **`Curve`**, or **`Lattice`** modifiers onto the whole assembly—press **`Tab`** to edit source blocks in-place and **`Ctrl + Alt + G`** to ungroup/bake. Export resolves every block type and orientation automatically.
 
 ### 2. Import a Bedrock / Realm Map Range & Edit Containers

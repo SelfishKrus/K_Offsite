@@ -67,6 +67,7 @@ from .scene_grid import (
     is_offsite_group_object,
     populate_imported_region,
     replace_block_object_type,
+    replace_selected_offsite_objects,
     resolve_cursor_placement_cell,
     spawn_block_object,
 )
@@ -221,11 +222,10 @@ class OFFSITE_OT_palette_click(bpy.types.Operator):
         settings.active_block_id = bid
         _ensure_solid_texture_shading(context)
 
-        selected_blocks = [o for o in context.selected_objects if is_offsite_block_object(o)]
-        if self.force_replace and selected_blocks:
-            for obj in selected_blocks:
-                replace_block_object_type(scene, obj, bid)
-            self.report({"INFO"}, f"Swapped {len(selected_blocks)} block(s) to {bid}.")
+        selected_targets = [o for o in context.selected_objects if is_offsite_exportable_object(o)]
+        if self.force_replace and selected_targets:
+            n_blocks, _n_groups, n_grp_blocks = replace_selected_offsite_objects(context, selected_targets, bid)
+            self.report({"INFO"}, f"Swapped {n_blocks + n_grp_blocks} block(s) to {bid}.")
             return {"FINISHED"}
 
         loc = _resolve_spawn_location(context)
@@ -413,21 +413,26 @@ class OFFSITE_OT_add_group_modifier(bpy.types.Operator):
 class OFFSITE_OT_replace_selected(bpy.types.Operator):
     bl_idname = "offsite.replace_selected"
     bl_label = "Replace Selected Blocks"
-    bl_description = "Swap all selected Offsite block objects to the active block type while preserving transforms"
+    bl_description = "Swap all selected Offsite blocks and Block Groups to the active block type while preserving transforms and modifiers"
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context: bpy.types.Context):
         scene = context.scene
         bid = scene.offsite.active_block_id
-        selected = [o for o in context.selected_objects if is_offsite_block_object(o)]
+        selected = [o for o in context.selected_objects if is_offsite_exportable_object(o)]
         if not selected:
-            self.report({"WARNING"}, "Select one or more Offsite block objects first.")
+            self.report({"WARNING"}, "Select one or more Offsite blocks or Block Groups first.")
             return {"CANCELLED"}
-        with suppress_glass_sync():
-            for obj in selected:
-                replace_block_object_type(scene, obj, bid, sync_glass=False)
-        sync_scene_glass(scene, force=True)
-        self.report({"INFO"}, f"Replaced {len(selected)} selected block(s) with {bid}.")
+        n_blocks, n_groups, n_grp_blocks = replace_selected_offsite_objects(context, selected, bid)
+        if n_groups == 0:
+            self.report({"INFO"}, f"Replaced {n_blocks} selected block(s) with {bid}.")
+        elif n_blocks == 0:
+            self.report({"INFO"}, f"Replaced {n_grp_blocks} block(s) across {n_groups} Block Group(s) with {bid}.")
+        else:
+            self.report(
+                {"INFO"},
+                f"Replaced {n_blocks + n_grp_blocks} block(s) ({n_groups} Block Group(s) + {n_blocks} block(s)) with {bid}.",
+            )
         return {"FINISHED"}
 
 
