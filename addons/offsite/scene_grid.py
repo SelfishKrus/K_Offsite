@@ -25,7 +25,20 @@ from .catalog import (
 from .icons import reload_icons
 from .mcpack import sanitize_slug
 from .mcstructure import PlacedVoxel
-from .nbt_le import TagCompound, dumps_nbt_le, loads_nbt_le
+from .nbt_le import TagByte, TagCompound, TagInt, dumps_nbt_le, loads_nbt_le
+from .rail_logic import (
+    RAIL_VARIANT_CURVE,
+    RAIL_VARIANT_FLAT,
+    RAIL_VARIANT_SLOPE,
+    VARIANT_STR_TO_INT,
+    can_rail_curve,
+    extract_rail_direction_from_matrix,
+    is_rail_block_id,
+    rail_direction_to_variant_and_euler,
+    stitch_modifier_rails,
+    suppress_rail_sync,
+    sync_scene_rails,
+)
 
 BUILD_COLLECTION = "Offsite_Build"
 GROUPS_COLLECTION = "Offsite_Groups"
@@ -33,6 +46,7 @@ COMPASS_OBJECT_NAME = "Offsite_Compass"
 ATTR_BLOCK_ID = "offsite_bid"
 ATTR_VERT_IDX = "offsite_vid"
 ATTR_WATERLOGGED = "offsite_wl"
+ATTR_RAIL_META = "offsite_rmeta"
 
 
 def block_id_hash(block_id: str) -> int:
@@ -315,7 +329,12 @@ def _add_uv_box(
                 loop[uv_layer].uv = (u, v)
 
 
-def _stamp_offsite_mesh_attributes(mesh: bpy.types.Mesh, block_id: str, waterlogged: bool = False) -> None:
+def _stamp_offsite_mesh_attributes(
+    mesh: bpy.types.Mesh,
+    block_id: str,
+    waterlogged: bool = False,
+    rail_meta: int = -1,
+) -> None:
     """Stamp native Blender POINT INT attributes so block identity & vertices survive Ctrl+J, Geometry Nodes, Array & Mirror."""
     n_verts = len(mesh.vertices)
     if n_verts == 0:
@@ -323,7 +342,7 @@ def _stamp_offsite_mesh_attributes(mesh: bpy.types.Mesh, block_id: str, waterlog
     bid_h = block_id_hash(block_id)
     wl_val = 1 if waterlogged else 0
 
-    for attr_name in (ATTR_BLOCK_ID, ATTR_VERT_IDX, ATTR_WATERLOGGED):
+    for attr_name in (ATTR_BLOCK_ID, ATTR_VERT_IDX, ATTR_WATERLOGGED, ATTR_RAIL_META):
         existing_attr = mesh.attributes.get(attr_name)
         if existing_attr is not None:
             mesh.attributes.remove(existing_attr)
@@ -334,6 +353,82 @@ def _stamp_offsite_mesh_attributes(mesh: bpy.types.Mesh, block_id: str, waterlog
     a_bid.data.foreach_set("value", [bid_h] * n_verts)
     a_vid.data.foreach_set("value", list(range(n_verts)))
     a_wl.data.foreach_set("value", [wl_val] * n_verts)
+    if rail_meta >= 0:
+        a_rm = mesh.attributes.new(ATTR_RAIL_META, "INT", "POINT")
+        a_rm.data.foreach_set("value", [int(rail_meta)] * n_verts)
+
+
+def _rail_texture_and_emission(block_id: str, variant: str, powered: bool) -> tuple[str, float]:
+    if block_id == "minecraft:rail":
+        return ("rail_normal_turned" if variant == "CURVE" else "rail_normal"), 0.0
+    if block_id == "minecraft:golden_rail":
+        return ("rail_golden_powered", 0.8) if powered else ("rail_golden", 0.0)
+    if block_id == "minecraft:detector_rail":
+        return ("rail_detector_powered", 0.5) if powered else ("rail_detector", 0.0)
+    if block_id == "minecraft:activator_rail":
+        return ("rail_activator_powered", 0.8) if powered else ("rail_activator", 0.0)
+    return "rail_normal", 0.0
+
+
+def ensure_rail_mesh(
+    scene: bpy.types.Scene,
+    block_id: str,
+    variant: str = "FLAT",
+    powered: bool = False,
+    waterlogged: bool = False,
+    rebuild: bool = False,
+) -> bpy.types.Mesh:
+    """Get or build the shared 3D FLAT, 45-degree SLOPE, or CURVE official-textured rail Mesh datablock."""
+    bdef = get_block_def(scene, block_id)
+    v_norm = variant.upper() if variant.upper() in VARIANT_STR_TO_INT else "FLAT"
+    if not can_rail_curve(block_id) and v_norm == "CURVE":
+        v_norm = "FLAT"
+    is_pw = bool(powered) and (block_id != "minecraft:rail")
+    wl_suffix = "_wl" if waterlogged else ""
+    pw_suffix = "_pw" if is_pw else ""
+    mesh_name = f"OffsiteMesh_{sanitize_slug(bdef.block_id)}_{v_norm.lower()}{pw_suffix}{wl_suffix}"
+
+    existing = bpy.data.meshes.get(mesh_name)
+    if (
+        existing is not None
+        and not rebuild
+        and len(existing.vertices) == 8
+        and len(existing.materials) > 0
+        and ATTR_BLOCK_ID in existing.attributes
+        and ATTR_RAIL_META in existing.attributes
+    ):
+        return existing
+
+    mesh = existing if existing is not None else bpy.data.meshes.new(mesh_name)
+    mesh.clear_geometry()
+    mesh.materials.clear()
+
+    tex_key, emission = _rail_texture_and_emission(block_id, v_norm, is_pw)
+    mat = _get_or_create_textured_material(
+        tex_key=tex_key,
+        fallback_rgba=bdef.color,
+        emission=emission,
+        alpha_mode="CUTOUT",
+    )
+    mesh.materials.append(mat)
+    face_mats = {k: 0 for k in ("top", "bottom", "north", "south", "east", "west")}
+
+    bm = bmesh.new()
+    uv_layer = bm.loops.layers.uv.new("UVMap")
+    _add_uv_box(bm, uv_layer, (-0.5, -0.5, -0.5), (0.5, 0.5, -0.4375), face_mats)
+    if v_norm == "SLOPE":
+        # Shear +Z smoothly along +Y so low South edge sits at z=-0.5..-0.4375 and high North edge climbs to z=+0.5..+0.5625
+        for v in bm.verts:
+            v.co.z += (v.co.y + 0.5) * 1.0
+    bm.normal_update()
+    bm.to_mesh(mesh)
+    bm.free()
+
+    rail_meta = (VARIANT_STR_TO_INT[v_norm] << 1) | (1 if is_pw else 0)
+    _stamp_offsite_mesh_attributes(mesh, bdef.block_id, waterlogged=waterlogged, rail_meta=rail_meta)
+    mesh["offsite_canonical_verts"] = len(mesh.vertices)
+    mesh.update()
+    return mesh
 
 
 def ensure_block_mesh(
@@ -344,6 +439,8 @@ def ensure_block_mesh(
 ) -> bpy.types.Mesh:
     """Get or build the shared official-textured Mesh datablock for a Bedrock block_id."""
     bdef = get_block_def(scene, block_id)
+    if bdef.shape == "RAIL" or is_rail_block_id(bdef.block_id):
+        return ensure_rail_mesh(scene, bdef.block_id, variant="FLAT", powered=False, waterlogged=waterlogged, rebuild=rebuild)
     wl_suffix = "_wl" if waterlogged else ""
     mesh_name = f"OffsiteMesh_{sanitize_slug(bdef.block_id)}{wl_suffix}"
     existing = bpy.data.meshes.get(mesh_name)
@@ -504,6 +601,12 @@ def _get_canonical_shape_geom(shape: str) -> tuple[int, list[Vector], Vector, tu
         _add_uv_box(bm, uv_layer, (-0.0625, -0.0625, 0.0625), (0.0625, 0.0625, 0.25), dummy_mats)
     elif shape == "TORCH":
         _add_uv_box(bm, uv_layer, (-0.0625, -0.0625, -0.50), (0.0625, 0.0625, 0.125), dummy_mats)
+    elif shape in ("RAIL", "RAIL_FLAT", "RAIL_CURVE"):
+        _add_uv_box(bm, uv_layer, (-0.5, -0.5, -0.5), (0.5, 0.5, -0.4375), dummy_mats)
+    elif shape == "RAIL_SLOPE":
+        _add_uv_box(bm, uv_layer, (-0.5, -0.5, -0.5), (0.5, 0.5, -0.4375), dummy_mats)
+        for v in bm.verts:
+            v.co.z += (v.co.y + 0.5) * 1.0
     else:
         _add_uv_box(bm, uv_layer, (-0.5, -0.5, -0.5), (0.5, 0.5, 0.5), dummy_mats)
 
@@ -583,24 +686,48 @@ def spawn_block_object(
     block_entity: TagCompound | None = None,
     collection: bpy.types.Collection | None = None,
     select: bool = True,
+    rail_direction: int | None = None,
+    rail_powered: bool = False,
+    sync_rails: bool = True,
 ) -> bpy.types.Object:
     """Spawn a real, selectable native Blender block object sharing the official-textured block mesh."""
     scene = context.scene
-    mesh = ensure_block_mesh(scene, block_id, waterlogged=bool(waterlogged))
+    is_rail = is_rail_block_id(block_id)
+    rdir = 0
+    if is_rail:
+        if rail_direction is not None:
+            rdir = int(rail_direction)
+        elif raw_states is not None and "rail_direction" in raw_states and isinstance(raw_states["rail_direction"], TagInt):
+            rdir = int(raw_states["rail_direction"].value)
+        if not can_rail_curve(block_id) and rdir > 5:
+            rdir = 0
+        if raw_states is not None and "rail_data_bit" in raw_states and isinstance(raw_states["rail_data_bit"], TagByte):
+            rail_powered = bool(raw_states["rail_data_bit"].value)
+        variant, rail_euler = rail_direction_to_variant_and_euler(rdir)
+        mesh = ensure_rail_mesh(scene, block_id, variant=variant, powered=rail_powered, waterlogged=bool(waterlogged))
+        if rail_direction is not None or raw_states is not None:
+            rotation_euler = rail_euler
+    else:
+        mesh = ensure_block_mesh(scene, block_id, waterlogged=bool(waterlogged))
+
     short = block_id.split(":", 1)[-1]
     obj = bpy.data.objects.new(short, mesh)
     obj.location = (float(location[0]), float(location[1]), float(location[2]))
     obj.rotation_euler = (float(rotation_euler[0]), float(rotation_euler[1]), float(rotation_euler[2]))
 
     props = obj.offsite_block
-    props.is_offsite_block = True
-    props.is_offsite_group = False
-    props.block_id = block_id
-    props.waterlogged = bool(waterlogged)
-    props.raw_states_b64 = encode_nbt_b64(raw_states)
-    props.block_entity_b64 = encode_nbt_b64(block_entity)
-    props.block_entity_summary = summarize_block_entity(block_entity)
-    props.imported_rot_euler = (float(rotation_euler[0]), float(rotation_euler[1]), float(rotation_euler[2]))
+    with suppress_rail_sync():
+        props.is_offsite_block = True
+        props.is_offsite_group = False
+        props.block_id = block_id
+        props.waterlogged = bool(waterlogged)
+        props.rail_direction = rdir
+        props.rail_powered = bool(rail_powered)
+        props.rail_manual_lock = False
+        props.raw_states_b64 = encode_nbt_b64(raw_states)
+        props.block_entity_b64 = encode_nbt_b64(block_entity)
+        props.block_entity_summary = summarize_block_entity(block_entity)
+        props.imported_rot_euler = (float(rotation_euler[0]), float(rotation_euler[1]), float(rotation_euler[2]))
     obj["offsite_block_id"] = block_id
 
     target_col = collection if collection is not None else ensure_build_collection(scene)
@@ -612,6 +739,9 @@ def spawn_block_object(
         obj.select_set(True)
         context.view_layer.objects.active = obj
 
+    if is_rail and sync_rails:
+        sync_scene_rails(scene, newly_touched=[obj])
+
     return obj
 
 
@@ -619,9 +749,16 @@ def replace_block_object_type(scene: bpy.types.Scene, obj: bpy.types.Object, new
     """Swap an existing Offsite block object's mesh & block_id while preserving transforms & clearing stale NBT."""
     old_id = get_object_block_id(obj)
     wl = get_object_waterlogged(obj)
-    mesh = ensure_block_mesh(scene, new_block_id, waterlogged=wl)
-    obj.data = mesh
     props = obj.offsite_block
+    if is_rail_block_id(new_block_id):
+        rdir = int(props.rail_direction) if is_rail_block_id(old_id) else 0
+        if not can_rail_curve(new_block_id) and rdir > 5:
+            rdir = 0
+        variant, _ = rail_direction_to_variant_and_euler(rdir)
+        mesh = ensure_rail_mesh(scene, new_block_id, variant=variant, powered=bool(props.rail_powered), waterlogged=wl)
+    else:
+        mesh = ensure_block_mesh(scene, new_block_id, waterlogged=wl)
+    obj.data = mesh
     props.is_offsite_block = True
     props.block_id = new_block_id
     if old_id != new_block_id:
@@ -629,6 +766,8 @@ def replace_block_object_type(scene: bpy.types.Scene, obj: bpy.types.Object, new
         props.block_entity_b64 = ""
         props.block_entity_summary = ""
     obj["offsite_block_id"] = new_block_id
+    if is_rail_block_id(new_block_id) or is_rail_block_id(old_id):
+        sync_scene_rails(scene, newly_touched=[obj])
 
 
 def count_offsite_blocks(scene: bpy.types.Scene) -> int:
@@ -729,6 +868,8 @@ def _deterministic_color_for_id(block_id: str) -> tuple[float, float, float]:
 
 def _infer_shape_and_schema(block_id: str, states: TagCompound) -> tuple[str, str]:
     short = block_id.split(":", 1)[-1]
+    if short in ("rail", "golden_rail", "detector_rail", "activator_rail") or "rail_direction" in states:
+        return "RAIL", ("RAIL_CURVE" if short == "rail" else "RAIL_STRAIGHT")
     if short.endswith("_stairs") or "weirdo_direction" in states:
         return "STAIR", "STAIR"
     if short.endswith("_slab") or "minecraft:vertical_half" in states:
@@ -825,8 +966,12 @@ def populate_imported_region(
             block_entity=v.block_entity,
             collection=build_col,
             select=False,
+            sync_rails=False,
         )
         spawned += 1
+
+    # Seed rail tracker with exact imported rail states (preserves existing switches/curves untouched!)
+    sync_scene_rails(scene, seed_only=True)
 
     # Sync export settings so exporting back replaces the exact imported region seamlessly
     settings.target_x = min_x
@@ -999,8 +1144,11 @@ def _collect_voxels_from_single_object(
     obj: bpy.types.Object,
     hash_to_bdef: dict[int, BlockDef],
     base_geom_cache: dict[str, tuple[int, list[Vector], Vector, tuple | None]],
-) -> list[PlacedVoxel]:
-    """Evaluate a single Offsite block, Ctrl+J multi-block mesh, or BlockGroup object (with all native modifiers)."""
+) -> tuple[list[PlacedVoxel], bool]:
+    """Evaluate a single Offsite block, Ctrl+J multi-block mesh, or BlockGroup object (with all native modifiers).
+
+    Returns (voxels, is_modifier_expanded).
+    """
     scene = context.scene
     is_group = is_offsite_group_object(obj)
     block_id = "" if is_group else get_object_block_id(obj)
@@ -1008,13 +1156,14 @@ def _collect_voxels_from_single_object(
     waterlogged_obj = False if is_group else get_object_waterlogged(obj)
     block_entity = None if is_group else decode_nbt_b64(obj.offsite_block.block_entity_b64)
 
-    def get_base_geom(bid: str) -> tuple[int, list[Vector], Vector, tuple | None]:
-        cached = base_geom_cache.get(bid)
+    def get_base_geom(bid: str, shape_override: str | None = None) -> tuple[int, list[Vector], Vector, tuple | None]:
+        key = shape_override or bid
+        cached = base_geom_cache.get(key)
         if cached is not None:
             return cached
-        bdef = get_block_def(scene, bid)
-        res = _get_canonical_shape_geom(bdef.shape)
-        base_geom_cache[bid] = res
+        shape_name = shape_override or get_block_def(scene, bid).shape
+        res = _get_canonical_shape_geom(shape_name)
+        base_geom_cache[key] = res
         return res
 
     # Fast path: ordinary single Offsite block with zero modifiers and single-block mesh
@@ -1027,8 +1176,19 @@ def _collect_voxels_from_single_object(
             world_mat = eval_obj.matrix_world.copy()
             t = world_mat.translation
             bx, by, bz = round(t.x), round(t.y), round(t.z)
-            states = _resolve_states_for_object(obj, bdef_obj, world_mat.to_3x3())
-            return [PlacedVoxel(bx, by, bz, block_id, states, waterlogged=waterlogged_obj, block_entity=block_entity)]
+            if is_rail_block_id(block_id):
+                raw_st = decode_nbt_b64(obj.offsite_block.raw_states_b64)
+                if raw_st is not None:
+                    states = raw_st
+                else:
+                    states = build_bedrock_states(
+                        bdef_obj.state_schema,
+                        rail_direction=int(obj.offsite_block.rail_direction),
+                        rail_powered=bool(obj.offsite_block.rail_powered),
+                    )
+            else:
+                states = _resolve_states_for_object(obj, bdef_obj, world_mat.to_3x3())
+            return [PlacedVoxel(bx, by, bz, block_id, states, waterlogged=waterlogged_obj, block_entity=block_entity)], False
 
     # Temporarily disable Mirror/Array vertex welding so every block instance keeps its full canonical vertex stride
     saved_merge_flags: list[tuple[bpy.types.Modifier, str, bool]] = []
@@ -1041,6 +1201,7 @@ def _collect_voxels_from_single_object(
             mod.use_merge_vertices = False
 
     out: list[PlacedVoxel] = []
+    has_non_group_modifiers = any(m.type != "NODES" or m.name != "OffsiteGroupSource" for m in obj.modifiers)
     try:
         depsgraph = context.evaluated_depsgraph_get()
         eval_obj = obj.evaluated_get(depsgraph)
@@ -1049,11 +1210,12 @@ def _collect_voxels_from_single_object(
         try:
             n_eval = len(eval_mesh.vertices)
             if n_eval == 0:
-                return out
+                return out, False
 
             attr_bid = eval_mesh.attributes.get(ATTR_BLOCK_ID)
             attr_vid = eval_mesh.attributes.get(ATTR_VERT_IDX)
             attr_wl = eval_mesh.attributes.get(ATTR_WATERLOGGED)
+            attr_rm = eval_mesh.attributes.get(ATTR_RAIL_META)
 
             if attr_bid is not None and attr_vid is not None and len(attr_bid.data) == n_eval and len(attr_vid.data) == n_eval:
                 bid_vals = [0] * n_eval
@@ -1063,6 +1225,10 @@ def _collect_voxels_from_single_object(
                 wl_vals = [0] * n_eval
                 if attr_wl is not None and len(attr_wl.data) == n_eval:
                     attr_wl.data.foreach_get("value", wl_vals)
+                rm_vals = [0] * n_eval
+                has_rm = attr_rm is not None and len(attr_rm.data) == n_eval
+                if has_rm:
+                    attr_rm.data.foreach_get("value", rm_vals)
 
                 cursor = 0
                 emitted_idx = 0
@@ -1075,7 +1241,23 @@ def _collect_voxels_from_single_object(
                     if bdef is None:
                         cursor += 1
                         continue
-                    n_base, _base_pts, base_mid, basis = get_base_geom(bdef.block_id)
+
+                    is_rail = is_rail_block_id(bdef.block_id)
+                    rail_var = RAIL_VARIANT_FLAT
+                    rail_pw = False
+                    shape_ov = None
+                    if is_rail:
+                        if has_rm:
+                            rm = int(rm_vals[cursor])
+                            rail_var = rm >> 1
+                            rail_pw = bool(rm & 1)
+                        shape_ov = (
+                            "RAIL_SLOPE"
+                            if rail_var == RAIL_VARIANT_SLOPE
+                            else ("RAIL_CURVE" if rail_var == RAIL_VARIANT_CURVE else "RAIL_FLAT")
+                        )
+
+                    n_base, _base_pts, base_mid, basis = get_base_geom(bdef.block_id, shape_override=shape_ov)
                     if (
                         n_base <= 0
                         or cursor + n_base > n_eval
@@ -1101,7 +1283,19 @@ def _collect_voxels_from_single_object(
                     bx, by, bz = round(cell_center.x), round(cell_center.y), round(cell_center.z)
                     wl = bool(wl_vals[cursor]) if attr_wl is not None else waterlogged_obj
 
-                    if not is_group and bdef.block_id == block_id:
+                    if is_rail:
+                        rdir = extract_rail_direction_from_matrix(
+                            can_curve=can_rail_curve(bdef.block_id),
+                            variant_id=rail_var,
+                            rot3=chunk_rot3,
+                        )
+                        states = build_bedrock_states(
+                            bdef.state_schema,
+                            rail_direction=rdir,
+                            rail_powered=rail_pw,
+                        )
+                        be_payload = None
+                    elif not is_group and bdef.block_id == block_id:
                         states = _resolve_states_for_object(
                             obj, bdef, chunk_rot3, force_update_orientation=(emitted_idx > 0)
                         )
@@ -1124,11 +1318,11 @@ def _collect_voxels_from_single_object(
                     )
                     emitted_idx += 1
                     cursor += n_base
-                return out
+                return out, (has_non_group_modifiers and len(out) > 1)
 
             # Legacy fallback for older .blend meshes without offsite_bid/offsite_vid attributes
             if is_group or bdef_obj is None or base_mesh is None:
-                return out
+                return out, False
             n_base = len(base_mesh.vertices)
             if n_base == 0 or n_eval == n_base or (n_eval % n_base != 0):
                 t = world_mat.translation
@@ -1137,7 +1331,7 @@ def _collect_voxels_from_single_object(
                 out.append(
                     PlacedVoxel(bx, by, bz, block_id, states, waterlogged=waterlogged_obj, block_entity=block_entity)
                 )
-                return out
+                return out, False
 
             base_pts = [v.co.copy() for v in base_mesh.vertices]
             bmin = Vector((min(p.x for p in base_pts), min(p.y for p in base_pts), min(p.z for p in base_pts)))
@@ -1170,13 +1364,17 @@ def _collect_voxels_from_single_object(
         for mod, attr_name, orig_val in saved_merge_flags:
             setattr(mod, attr_name, orig_val)
 
-    return out
+    return out, (has_non_group_modifiers and len(out) > 1)
 
 
 def collect_voxels_from_object(context: bpy.types.Context, obj: bpy.types.Object) -> list[PlacedVoxel]:
     """Public helper to evaluate one Offsite block or BlockGroup object (used by Ungroup/Bake & Export)."""
     hash_to_bdef = {block_id_hash(b.block_id): b for b in get_all_block_defs(context.scene)}
-    return _collect_voxels_from_single_object(context, obj, hash_to_bdef, {})
+    voxels, is_mod = _collect_voxels_from_single_object(context, obj, hash_to_bdef, {})
+    if is_mod:
+        mod_rail_idx = {i for i, v in enumerate(voxels) if is_rail_block_id(v.block_id)}
+        stitch_modifier_rails(voxels, mod_rail_idx)
+    return voxels
 
 
 def collect_placed_voxels(context: bpy.types.Context) -> list[PlacedVoxel]:
@@ -1185,12 +1383,22 @@ def collect_placed_voxels(context: bpy.types.Context) -> list[PlacedVoxel]:
     hash_to_bdef = {block_id_hash(b.block_id): b for b in get_all_block_defs(scene)}
     base_geom_cache: dict[str, tuple[int, list[Vector], Vector, tuple | None]] = {}
     placed: list[PlacedVoxel] = []
+    modifier_rail_indices: set[int] = set()
 
     for obj in scene.objects:
         if obj.hide_viewport or not is_offsite_exportable_object(obj):
             continue
         if _is_object_in_groups_library(obj):
             continue
-        placed.extend(_collect_voxels_from_single_object(context, obj, hash_to_bdef, base_geom_cache))
+        start_idx = len(placed)
+        voxels, is_mod = _collect_voxels_from_single_object(context, obj, hash_to_bdef, base_geom_cache)
+        placed.extend(voxels)
+        if is_mod:
+            for offset, v in enumerate(voxels):
+                if is_rail_block_id(v.block_id):
+                    modifier_rail_indices.add(start_idx + offset)
+
+    if modifier_rail_indices:
+        stitch_modifier_rails(placed, modifier_rail_indices)
 
     return placed

@@ -2,7 +2,7 @@
 
 > **中文用户请阅读**：📖 [**中文用户手册（含 3 段操作演示视频与步骤截图）**](docs/USER_MANUAL_CN.md)
 
-**Offsite** (`v0.4.0`) is a Blender 4.2+ / 5.2+ Extension for **Minecraft Bedrock Edition & Realms**: build from scratch using **642 official Bedrock 1.26.70 architecture blocks** with **official Minecraft textures**, an **image-led icon palette**, and **100% native Blender object & modifier workflows**, or **import any coordinate range from a Bedrock / Realm map into Blender**, edit it natively, and **export it back to replace edited & deleted blocks** while **restoring special container & BlockEntity states** (chests with items & enchantments, double chests, barrels, shulker boxes, furnaces, hoppers, signs, and waterlogged states).
+**Offsite** (`v0.5.0`) is a Blender 4.2+ / 5.2+ Extension for **Minecraft Bedrock Edition & Realms**: build from scratch using **646 official Bedrock 1.26.70 architecture & railroad blocks** with **official Minecraft textures**, an **image-led icon palette**, **1:1 Minecraft rail connection logic**, and **100% native Blender object & modifier workflows**, or **import any coordinate range from a Bedrock / Realm map into Blender**, edit it natively, and **export it back to replace edited & deleted blocks** while **restoring special container & BlockEntity states** (chests with items & enchantments, double chests, barrels, shulker boxes, furnaces, hoppers, signs, rails, and waterlogged states).
 
 ![Offsite Official Icon Palette & Native Textured Blocks](docs/images/01_palette_ui.png)
 
@@ -10,9 +10,9 @@
 
 ## Features
 
-- **Complete Latest Bedrock Edition Architecture Library (642 Built-in Blocks + Auto-Registration)**
-  - Bundled official vanilla Bedrock `1.26.70` textures (`Mojang/bedrock-samples`, 458 normalized `16×16` PNG textures & 642 `64×64` PNG icons) with crisp pixel-art **`Closest` interpolation**, upright world-aligned UVs, and Solid-mode Texture shading (`color_type = 'TEXTURE'`).
-  - Covers every architecture family in latest Bedrock Edition: all 13 wood/hyphae sets (including Pale Oak & Poplar), Resin/Cinnabar/Sulfur/Calcite/Tuff/Mud/Deepslate/Blackstone/Copper/Prismarine/Purpur/Quartz/Sandstone/Packed Ice/Snow masonry, all ~98 stairs, all ~100 slabs, all 37 walls, all fences/gates/trapdoors (including vertical open shutters), metal bars & chains, all 16 colors of concrete, terracotta, glazed terracotta, wool, stained glass & panes, all lighting & containers.
+- **Complete Latest Bedrock Edition Architecture & Railroad Library (646 Built-in Blocks + Auto-Registration)**
+  - Bundled official vanilla Bedrock `1.26.70` textures (`Mojang/bedrock-samples`, 466 normalized `16×16` PNG textures & 646 `64×64` PNG icons) with crisp pixel-art **`Closest` interpolation**, upright world-aligned UVs, and Solid-mode Texture shading (`color_type = 'TEXTURE'`).
+  - Covers every architecture family in latest Bedrock Edition plus **all 4 railroad blocks** (`minecraft:rail`, `minecraft:golden_rail`, `minecraft:detector_rail`, `minecraft:activator_rail`) with **1:1 Minecraft `BaseRailBlock` / `RailState` connection logic**—live straight/curved (`6..9` with `rail_normal_turned.png`) and 45° ascending sloped (`2..5`) 3D track meshes, 2-connection saturation locking, South-East Rule & redstone T-junction switching (`Powered / Switched` toggle), non-curving Powered/Detector/Activator rails with glowing `rail_data_bit=1` textures, move/delete self-healing, and diagonal `Array` ramp / `Mirror` reflection support.
 - **Image-Led Creative-Inventory UI, Explicit Add & Spawn Coordinate Offset**
   - Clicking any official block icon in the 5-column palette grid (with automatic pagination when browsing >100 blocks) or hero popup gallery **only selects** the active block—blocks spawn **only when you click `Add Block`** (or invoke native `Shift + A → Offsite Bedrock Block`).
   - Includes an integer **`Spawn Offset (X, Y, Z)`** right under `Add Block` to offset newly spawned blocks, starter pavilions, and voxelized meshes directly from the 3D Cursor.
@@ -39,10 +39,11 @@ K_Offsite/
 │   ├── images/                          # 5 live Blender 5.2 UI screenshots
 │   └── videos/                          # 3 recorded 720p H.264 MP4 tutorials (with CN subtitles)
 ├── addons/
-│   └── offsite/                         # Blender 4.2+ / 5.2+ Extension Add-on (v0.4.0)
+│   └── offsite/                         # Blender 4.2+ / 5.2+ Extension Add-on (v0.5.0)
 │       ├── blender_manifest.toml        # Blender Extension manifest
-│       ├── __init__.py                  # Extension registration & Shift+A menu hook
-│       ├── catalog.py                   # 642 Bedrock 1.26.70 architecture blocks & state codecs
+│       ├── __init__.py                  # Extension registration, Shift+A hook & rail sync handler
+│       ├── catalog.py                   # 646 Bedrock 1.26.70 architecture & rail blocks
+│       ├── rail_logic.py                # 1:1 Minecraft BaseRailBlock / RailState connection solver
 │       ├── asset_sync.py                # Official Mojang texture normalizer & 64x64 icon renderer
 │       ├── icons.py                     # bpy.utils.previews official icon loader
 │       ├── nbt_le.py                    # Pure-Python Little-Endian Bedrock NBT codec
@@ -50,12 +51,12 @@ K_Offsite/
 │       ├── realms_client.py             # Microsoft/Xbox Live OAuth & Bedrock Realms API client
 │       ├── mcstructure.py               # .mcstructure serializer, region air-carving & BE restorer
 │       ├── mcpack.py                    # Behavior Pack (.mcpack) & tick state-machine generator
-│       ├── scene_grid.py                # Native blocks, Block Groups, modifier evaluator & import
+│       ├── scene_grid.py                # Native blocks, 3D rails, Block Groups, modifiers & import
 │       ├── operators.py                 # Select/Add, Offset, Groups, Boundary Voxelizer & export
 │       ├── ui.py                        # Image-led Sidebar > Offsite panels & Shift+A menu
 │       └── assets/
-│           ├── textures/                # 458 normalized 16x16 official Bedrock PNG textures
-│           └── icons/                   # 642 official 64x64 Minecraft block/item icon PNGs
+│           ├── textures/                # 466 normalized 16x16 official Bedrock PNG textures
+│           └── icons/                   # 646 official 64x64 Minecraft block/item icon PNGs
 └── mcpack/
     ├── Offsite_Starter_Pavilion.mcpack  # Ready-to-import Realm Behavior Pack (Starter Pavilion at 0, 64, 0)
     └── offsite_behavior_pack/           # Unpacked Behavior Pack source layout
@@ -68,13 +69,13 @@ K_Offsite/
 ### Option 1: Build & Auto-Install via PowerShell (Blender 4.2+ / 5.2+)
 ```powershell
 blender --command extension build --source-dir addons/offsite --output-dir dist
-blender --command extension install-file -r user_default -e dist/offsite-0.4.0.zip
+blender --command extension install-file -r user_default -e dist/offsite-0.5.0.zip
 ```
 
 ### Option 2: Install from Disk in Blender UI
-1. Build `dist/offsite-0.4.0.zip` (or download from releases).
+1. Build `dist/offsite-0.5.0.zip` (or download from releases).
 2. In Blender, open **Edit → Preferences → Get Extensions**.
-3. Click the top-right dropdown (`⌄`) → **Install from Disk...** and choose `dist/offsite-0.4.0.zip`.
+3. Click the top-right dropdown (`⌄`) → **Install from Disk...** and choose `dist/offsite-0.5.0.zip`.
 
 ---
 

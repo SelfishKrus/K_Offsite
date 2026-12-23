@@ -35,6 +35,7 @@ from .mcpack import (
     sanitize_slug,
 )
 from .mcstructure import compile_tiled_structures
+from .rail_logic import clear_rail_snapshot, is_rail_block_id, sync_scene_rails
 from .scene_grid import (
     GROUPS_COLLECTION,
     _find_layer_collection,
@@ -288,9 +289,11 @@ class OFFSITE_OT_ungroup_blocks(bpy.types.Operator):
                     raw_states=v.states,
                     collection=build_col,
                     select=False,
+                    sync_rails=False,
                 )
                 spawned_objs.append(obj)
             bpy.data.objects.remove(grp, do_unlink=True)
+        sync_scene_rails(scene, seed_only=True)
 
         # Clean up source collections no longer referenced by any remaining BlockGroup
         still_used = {
@@ -386,6 +389,7 @@ class OFFSITE_OT_snap_selected(bpy.types.Operator):
                 round(obj.rotation_euler.y / half_pi) * half_pi,
                 round(obj.rotation_euler.z / half_pi) * half_pi,
             )
+        sync_scene_rails(context.scene)
         self.report({"INFO"}, f"Snapped {len(selected)} block(s) to exact 1m grid and 90° angles.")
         return {"FINISHED"}
 
@@ -777,6 +781,7 @@ class OFFSITE_OT_clear_build(bpy.types.Operator):
                 bpy.data.collections.remove(sub)
         context.scene.offsite.has_imported_region = False
         context.scene.offsite.replace_imported_region = False
+        clear_rail_snapshot(context.scene)
         self.report({"INFO"}, f"Cleared {removed} Offsite block/group object(s).")
         return {"FINISHED"}
 

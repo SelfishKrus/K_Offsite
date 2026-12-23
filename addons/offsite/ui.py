@@ -18,11 +18,18 @@ from . import realms_client
 from .catalog import CATEGORIES, SHAPE_ITEMS, STATE_SCHEMA_ITEMS
 from .icons import get_icon_id
 from .mcpack import ANIMATION_MODES, sanitize_slug
+from .rail_logic import (
+    RAIL_DIRECTION_LABELS,
+    is_rail_block_id,
+    rail_direction_to_variant_and_euler,
+    sync_scene_rails,
+)
 from .scene_grid import (
     count_offsite_blocks,
     count_offsite_groups,
     count_preserved_containers,
     ensure_block_mesh,
+    ensure_rail_mesh,
     get_all_block_defs,
     get_block_def,
     is_offsite_block_object,
@@ -97,7 +104,24 @@ def _on_waterlogged_update(self, context: bpy.types.Context) -> None:
     obj = getattr(self, "id_data", None)
     if obj is not None and isinstance(obj, bpy.types.Object) and self.is_offsite_block and self.block_id:
         scene = context.scene if context is not None else bpy.context.scene
-        obj.data = ensure_block_mesh(scene, self.block_id, waterlogged=bool(self.waterlogged))
+        if is_rail_block_id(self.block_id):
+            variant, _ = rail_direction_to_variant_and_euler(int(self.rail_direction))
+            obj.data = ensure_rail_mesh(
+                scene,
+                self.block_id,
+                variant=variant,
+                powered=bool(self.rail_powered),
+                waterlogged=bool(self.waterlogged),
+            )
+        else:
+            obj.data = ensure_block_mesh(scene, self.block_id, waterlogged=bool(self.waterlogged))
+
+
+def _on_rail_powered_update(self, context: bpy.types.Context) -> None:
+    obj = getattr(self, "id_data", None)
+    if obj is not None and isinstance(obj, bpy.types.Object) and self.is_offsite_block and is_rail_block_id(self.block_id):
+        scene = context.scene if context is not None else bpy.context.scene
+        sync_scene_rails(scene, newly_touched=[obj])
 
 
 def _on_palette_filter_update(self, context: bpy.types.Context) -> None:
@@ -117,6 +141,24 @@ class OffsiteObjectProps(bpy.types.PropertyGroup):
         description="Place water in Layer 1 of this block inside Minecraft Bedrock",
         default=False,
         update=_on_waterlogged_update,
+    )
+    rail_direction: IntProperty(
+        name="Rail Direction",
+        description="Bedrock rail_direction (0..9): 0-1 flat, 2-5 ascending slopes, 6-9 curves",
+        default=0,
+        min=0,
+        max=9,
+    )
+    rail_powered: BoolProperty(
+        name="Powered / Switched",
+        description="Power golden/detector/activator rails (rail_data_bit=1) or switch a curved rail T-junction 1:1 with MC redstone",
+        default=False,
+        update=_on_rail_powered_update,
+    )
+    rail_manual_lock: BoolProperty(
+        name="Lock Rail Shape",
+        description="Freeze this rail's shape so adjacent rail edits do not alter it",
+        default=False,
     )
     raw_states_b64: StringProperty(
         name="Raw Bedrock States (NBT)",
@@ -337,6 +379,13 @@ class VIEW3D_PT_offsite_palette(bpy.types.Panel):
         selected_exportable = [o for o in context.selected_objects if is_offsite_exportable_object(o)]
         if is_offsite_block_object(active_obj):
             hero.prop(active_obj.offsite_block, "waterlogged", icon="MOD_FLUIDSIM")
+            if is_rail_block_id(active_obj.offsite_block.block_id):
+                rbox = hero.box()
+                rdir = int(active_obj.offsite_block.rail_direction)
+                rbox.label(text=f"Rail: {RAIL_DIRECTION_LABELS.get(rdir, str(rdir))}", icon="CURVE_PATH")
+                rrow = rbox.row(align=True)
+                rrow.prop(active_obj.offsite_block, "rail_powered", icon="LIGHT_SUN")
+                rrow.prop(active_obj.offsite_block, "rail_manual_lock", text="Lock", icon="LOCKED")
             if active_obj.offsite_block.block_entity_summary:
                 be_box = hero.box()
                 be_box.label(text=active_obj.offsite_block.block_entity_summary, icon="PACKAGE")

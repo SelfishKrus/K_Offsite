@@ -1,6 +1,6 @@
 # Offsite 中文用户手册（Minecraft 基岩版 & Realm Blender 插件）
 
-> **适用版本**：Offsite `v0.4.0` · **Blender 4.2+ / 5.2+ LTS** · **Minecraft Bedrock Edition（基岩版）1.26.70 & Realms 领域服**
+> **适用版本**：Offsite `v0.5.0` · **Blender 4.2+ / 5.2+ LTS** · **Minecraft Bedrock Edition（基岩版）1.26.70 & Realms 领域服**
 
 **Offsite** 是一款面向 Minecraft 基岩版与 Realms 领域服的 Blender 官方扩展插件。你可以直接在 Blender 里使用**官方像素贴图与官方方块图标**搭建建筑，也可以把**现有基岩版存档或 Realm 领域服的指定坐标区域**导入 Blender 进行自由改造，最后**无损导出并替换回原地图 / Realm**——包括箱子里的物品、附魔装备、木桶、潜影盒、熔炉、告示牌文字与含水状态都会完整还原。
 
@@ -24,10 +24,10 @@
 
 ### 安装步骤（离线扩展包）
 
-1. 构建或获取安装包 `dist/offsite-0.4.0.zip`（在项目根目录运行 `blender --command extension build --source-dir addons/offsite --output-dir dist` 即可打包；已内置全部 **458 张官方 16×16 像素贴图与 642 枚最新基岩版 1.26.70 官方建筑方块 64×64 图标**，安装后**完全离线可用**）。
+1. 构建或获取安装包 `dist/offsite-0.5.0.zip`（在项目根目录运行 `blender --command extension build --source-dir addons/offsite --output-dir dist` 即可打包；已内置全部 **466 张官方 16×16 像素贴图与 646 枚最新基岩版 1.26.70 官方建筑与铁轨方块 64×64 图标**，安装后**完全离线可用**）。
 2. 打开 **Blender 4.2+** 或 **Blender 5.2+ LTS**。
 3. 点击顶部菜单：**编辑（Edit） → 偏好设置（Preferences） → 获取扩展（Get Extensions）**。
-4. 点击右上角下拉箭头 `⌄` → 选择 **从磁盘安装…（Install from Disk...）** → 选中 `offsite-0.4.0.zip` 并勾选启用。
+4. 点击右上角下拉箭头 `⌄` → 选择 **从磁盘安装…（Install from Disk...）** → 选中 `offsite-0.5.0.zip` 并勾选启用。
 5. 回到 3D 视图，按键盘 `N` 键展开右侧边栏，切换到 **`Offsite`** 标签页即可使用。
 
 > **提示**：首次使用时建议点击面板顶部的刷新图标（初始化场景），会自动开启 **1 米绝对网格吸附**、**90° 旋转吸附**以及 **Solid 实体纹理显示模式**，让每个方块都清晰呈现原版像素贴图。
@@ -56,6 +56,7 @@ Offsite 完全遵循 **Blender 原生交互习惯**——不会劫持你的鼠�
 | **批量替换材质（Swap）** | 选中方块后点击 **`Swap Selected`** | 将当前选中的所有方块一键替换为当前激活的方块材质，同时无损保留原有位置与旋转角度 |
 | **成组与原生修改器（Block Groups）** | 选中多个方块点击 **`Group Selected`**（或原生 `Ctrl + J` 合并），再在修改器面板添加 `Array` / `Mirror` / `Curve` / `Lattice` | 使用 Blender 原生集合 + 几何节点组（`BlockGroup`）或 `Ctrl+J`，可对**整组不同方块**统一叠加阵列、镜像等原生修改器，支持 **`Edit Source`** 编辑原组与 **`Ungroup / Bake`** 烘焙拆散，导出时自动识别每个方块的种类与镜像朝向 |
 | **含水方块（Waterlogged）** | 选中楼梯、半砖、栅栏等方块后，在顶部卡片勾选 **`Waterlogged`** | 导出至基岩版时自动写入 Layer 1 含水层（在方块组内同样保留） |
+| **1:1 铁轨自动连接（全 4 种铁轨）** | 在 Utility 分类或搜索 `rail` 选择 **普通铁轨 / 动力铁轨 / 探测铁轨 / 激活铁轨** 并放置/拖动/复制 | 1:1 还原 Minecraft 原版 `RailState` 连接机制：实时自动形成 **90° 弯道（`rail_direction 6..9`）**、**45° 爬坡斜轨（`2..5`）**、**2 连接饱和锁定（已有直线不被旁侧新轨掰弯）**、**T 字路口东南法则（默认 South-East，勾选 `Powered / Switched` 即按红石切换分支）**，动力/探测/激活铁轨严格限制直线与斜坡并支持点亮态贴图，且兼容 `Array` 斜坡阵列与 `Mirror` 镜像反射 |
 | **一键生成示例建筑** | 点击图标网格底部的 **`Pavilion`** 按钮 | 自动生成 327 个原生方块组成的示例凉亭（自动叠加当前 `Spawn Offset`） |
 
 ![使用原生 Blender 工具构建的 327 方块示例凉亭](images/02_native_building.png)

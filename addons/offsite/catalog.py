@@ -17,7 +17,7 @@ CATEGORIES: list[tuple[str, str, str, str, int]] = [
     ("WALL_FENCE", "Walls", "Walls, fences, gates, trapdoors, metal bars, and chains", "MOD_BUILD", 5),
     ("GLASS_LIGHT", "Light", "Glass, stained glass, panes, bulbs, lanterns, and torches", "LIGHT_SUN", 6),
     ("COLOR", "Color", "All 16 concretes, terracottas, glazed terracottas, and wools", "COLOR", 7),
-    ("CONTAINER", "Utility", "Chests, barrels, furnaces, hoppers, and workstations", "PACKAGE", 8),
+    ("CONTAINER", "Utility", "Chests, barrels, furnaces, hoppers, workstations, and rails", "PACKAGE", 8),
     ("DECOR", "Decor", "Landscaping, leaves, foliage, and natural accents", "ASSET_MANAGER", 9),
 ]
 
@@ -36,6 +36,7 @@ SHAPE_ITEMS: list[tuple[str, str, str]] = [
     ("ROD", "Rod", "Directional architectural rod"),
     ("LANTERN", "Lantern", "Standing or hanging lantern"),
     ("TORCH", "Torch", "Floor torch"),
+    ("RAIL", "Rail Track", "Flat, 45-degree sloped, or curved railroad track"),
 ]
 
 STATE_SCHEMA_ITEMS: list[tuple[str, str, str]] = [
@@ -56,6 +57,8 @@ STATE_SCHEMA_ITEMS: list[tuple[str, str, str]] = [
     ("LANTERN", "Lantern (hanging)", "Bedrock standing/hanging lantern"),
     ("TORCH", "Torch (torch_facing_direction=top)", "Bedrock floor torch"),
     ("LEAVES", "Leaves (persistent_bit=1)", "Non-decaying player-placed leaves"),
+    ("RAIL_CURVE", "Rail (rail_direction 0..9)", "Bedrock curvable & sloped railroad track"),
+    ("RAIL_STRAIGHT", "Special Rail (rail_direction 0..5 + rail_data_bit)", "Bedrock powered/detector/activator rail"),
 ]
 
 @dataclass(frozen=True)
@@ -442,6 +445,14 @@ OFFICIAL_TEXTURE_PATHS: dict[str, str] = {
     'quartz_block_side': 'textures/blocks/quartz_block_side',
     'quartz_block_top': 'textures/blocks/quartz_block_top',
     'quartz_bricks': 'textures/blocks/quartz_bricks',
+    'rail_activator': 'textures/blocks/rail_activator',
+    'rail_activator_powered': 'textures/blocks/rail_activator_powered',
+    'rail_detector': 'textures/blocks/rail_detector',
+    'rail_detector_powered': 'textures/blocks/rail_detector_powered',
+    'rail_golden': 'textures/blocks/rail_golden',
+    'rail_golden_powered': 'textures/blocks/rail_golden_powered',
+    'rail_normal': 'textures/blocks/rail_normal',
+    'rail_normal_turned': 'textures/blocks/rail_normal_turned',
     'red_nether_brick': 'textures/blocks/red_nether_brick',
     'red_sand': 'textures/blocks/red_sand',
     'red_sandstone_bottom': 'textures/blocks/red_sandstone_bottom',
@@ -1199,6 +1210,10 @@ CATALOG: list[BlockDef] = [
     BlockDef('minecraft:loom', 'Loom', 'CONTAINER', 'CUBE', 'NONE', (0.572, 0.397, 0.284, 1.0), FaceTextures('loom_top', 'loom_bottom', 'loom_front', 'loom_side', 'loom_side', 'loom_side')),
     BlockDef('minecraft:bookshelf', 'Bookshelf', 'CONTAINER', 'CUBE', 'NONE', (0.461, 0.371, 0.235, 1.0), _COL('planks_oak', 'bookshelf')),
     BlockDef('minecraft:chiseled_bookshelf', 'Chiseled Bookshelf', 'CONTAINER', 'CUBE', 'NONE', (0.687, 0.555, 0.339, 1.0), FaceTextures('chiseled_bookshelf_top', 'chiseled_bookshelf_top', 'chiseled_bookshelf_empty', 'chiseled_bookshelf_side', 'chiseled_bookshelf_side', 'chiseled_bookshelf_side')),
+    BlockDef('minecraft:rail', 'Rail', 'CONTAINER', 'RAIL', 'RAIL_CURVE', (0.49, 0.45, 0.37, 1.0), _U('rail_normal', item_icon='rail_normal'), alpha_mode='CUTOUT'),
+    BlockDef('minecraft:golden_rail', 'Powered Rail', 'CONTAINER', 'RAIL', 'RAIL_STRAIGHT', (0.78, 0.61, 0.22, 1.0), _U('rail_golden', item_icon='rail_golden'), alpha_mode='CUTOUT'),
+    BlockDef('minecraft:detector_rail', 'Detector Rail', 'CONTAINER', 'RAIL', 'RAIL_STRAIGHT', (0.54, 0.38, 0.32, 1.0), _U('rail_detector', item_icon='rail_detector'), alpha_mode='CUTOUT'),
+    BlockDef('minecraft:activator_rail', 'Activator Rail', 'CONTAINER', 'RAIL', 'RAIL_STRAIGHT', (0.56, 0.36, 0.29, 1.0), _U('rail_activator', item_icon='rail_activator'), alpha_mode='CUTOUT'),
     # --- DECOR ---
     BlockDef('minecraft:grass_block', 'Grass Block', 'DECOR', 'CUBE', 'NONE', (0.497, 0.42, 0.257, 1.0), _TBS('grass_carried', 'dirt', 'grass_side_carried')),
     BlockDef('minecraft:podzol', 'Podzol', 'DECOR', 'CUBE', 'NONE', (0.48, 0.344, 0.224, 1.0), _TBS('dirt_podzol_top', 'dirt', 'dirt_podzol_side')),
@@ -1274,6 +1289,8 @@ def build_bedrock_states(
     vertical_half: int = 0,
     pillar_axis: int = 0,
     six_dir: int = 1,
+    rail_direction: int = 0,
+    rail_powered: bool = False,
 ) -> TagCompound:
     """Build the exact Bedrock 1.26.70 NBT block state compound for a block schema."""
     facing_norm = int(facing) % 4
@@ -1283,6 +1300,17 @@ def build_bedrock_states(
 
     if state_schema == "NONE":
         return TagCompound({})
+    if state_schema == "RAIL_CURVE":
+        rdir = max(0, min(9, int(rail_direction)))
+        return TagCompound({"rail_direction": TagInt(rdir)})
+    if state_schema == "RAIL_STRAIGHT":
+        rdir = max(0, min(5, int(rail_direction)))
+        return TagCompound(
+            {
+                "rail_direction": TagInt(rdir),
+                "rail_data_bit": TagByte(1 if rail_powered else 0),
+            }
+        )
     if state_schema == "STAIR":
         return TagCompound(
             {
@@ -1379,6 +1407,20 @@ def compute_instance_euler(
         return (0.0, math.pi if half_norm else 0.0, yaw)
     if shape == "LANTERN":
         return (0.0, math.pi if half_norm else 0.0, 0.0)
+    if shape == "RAIL":
+        rail_yaws = {
+            0: 0.0,
+            1: -math.pi * 0.5,
+            2: -math.pi * 0.5,
+            3: math.pi * 0.5,
+            4: 0.0,
+            5: math.pi,
+            6: 0.0,
+            7: -math.pi * 0.5,
+            8: math.pi,
+            9: math.pi * 0.5,
+        }
+        return (0.0, 0.0, rail_yaws.get(int(six_dir), 0.0))
     if shape == "ROD" or state_schema == "FACING6":
         rod_eulers = {
             0: (math.pi, 0.0, 0.0),
@@ -1445,6 +1487,8 @@ def bedrock_states_to_blender_euler(
             facing = _FDIR_TO_CARDINAL[six_dir]
     if "hanging" in states and isinstance(states["hanging"], TagByte):
         half = 1 if states["hanging"].value else 0
+    if "rail_direction" in states and isinstance(states["rail_direction"], TagInt):
+        six_dir = max(0, min(9, int(states["rail_direction"].value)))
     if state_schema == "WALL":
         north_conn = states.get("wall_connection_type_north")
         if isinstance(north_conn, TagString) and north_conn.value != "none":

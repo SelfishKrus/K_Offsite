@@ -7,7 +7,7 @@ def register() -> None:
     import bpy
     from bpy.props import PointerProperty
 
-    from . import icons, operators, ui
+    from . import icons, operators, rail_logic, ui
 
     icons.ensure_previews()
     for cls in ui.CLASSES:
@@ -17,13 +17,15 @@ def register() -> None:
     for cls in operators.CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.VIEW3D_MT_add.append(ui.draw_shift_a_menu)
+    rail_logic.register_handlers()
 
 
 def unregister() -> None:
     import bpy
 
-    from . import icons, operators, ui
+    from . import icons, operators, rail_logic, ui
 
+    rail_logic.unregister_handlers()
     try:
         bpy.types.VIEW3D_MT_add.remove(ui.draw_shift_a_menu)
     except ValueError:
