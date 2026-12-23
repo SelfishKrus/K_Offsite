@@ -1,6 +1,6 @@
 # Offsite 中文用户手册（Minecraft 基岩版 & Realm Blender 插件）
 
-> **适用版本**：Offsite `v0.6.1` · **Blender 4.2+ / 5.2+ LTS** · **Minecraft Bedrock Edition（基岩版）1.26.70 & Realms 领域服**
+> **适用版本**：Offsite `v0.6.2` · **Blender 4.2+ / 5.2+ LTS** · **Minecraft Bedrock Edition（基岩版）1.26.70 & Realms 领域服**
 
 **Offsite** 是一款面向 Minecraft 基岩版与 Realms 领域服的 Blender 官方扩展插件。你可以直接在 Blender 里使用**官方像素贴图与官方方块图标**搭建建筑，也可以把**现有基岩版存档或 Realm 领域服的指定坐标区域**导入 Blender 进行自由改造，最后**无损导出并替换回原地图 / Realm**——包括箱子里的物品、附魔装备、木桶、潜影盒、熔炉、告示牌文字与含水状态都会完整还原。
 
@@ -24,10 +24,10 @@
 
 ### 安装步骤（离线扩展包）
 
-1. 构建或获取安装包 `dist/offsite-0.6.1.zip`（在项目根目录运行 `blender --command extension build --source-dir addons/offsite --output-dir dist` 即可打包；已内置全部 **466 张官方 16×16 像素贴图与 646 枚最新基岩版 1.26.70 官方建筑与铁轨方块 64×64 图标**，安装后**完全离线可用**）。
+1. 构建或获取安装包 `dist/offsite-0.6.2.zip`（在项目根目录运行 `blender --command extension build --source-dir addons/offsite --output-dir dist` 即可打包；已内置全部 **466 张官方 16×16 像素贴图与 646 枚最新基岩版 1.26.70 官方建筑与铁轨方块 64×64 图标**，安装后**完全离线可用**）。
 2. 打开 **Blender 4.2+** 或 **Blender 5.2+ LTS**。
 3. 点击顶部菜单：**编辑（Edit） → 偏好设置（Preferences） → 获取扩展（Get Extensions）**。
-4. 点击右上角下拉箭头 `⌄` → 选择 **从磁盘安装…（Install from Disk...）** → 选中 `offsite-0.6.1.zip` 并勾选启用。
+4. 点击右上角下拉箭头 `⌄` → 选择 **从磁盘安装…（Install from Disk...）** → 选中 `offsite-0.6.2.zip` 并勾选启用。
 5. 回到 3D 视图，按键盘 `N` 键展开右侧边栏，切换到 **`Offsite`** 标签页即可使用。
 
 > **提示**：首次使用时建议点击面板顶部的刷新图标（初始化场景），会自动开启 **1 米绝对网格吸附**、**90° 旋转吸附**以及 **Solid 实体纹理显示模式**，让每个方块都清晰呈现原版像素贴图。
@@ -166,7 +166,7 @@ Offsite 完全遵循 **Blender 原生交互习惯**——不会劫持你的鼠�
 
 - **Block Groups & Native Modifiers（方块成组与原生修改器）**：支持将多个异质方块打包为原生 Blender `BlockGroup`（底层基于 Blender 原生集合 + 几何节点实例实现），提供 **`Group Selected`**、**`Edit Source`**、**`Ungroup / Bake`** 以及快捷 **`+ Array`** / **`+ Mirror`** 按钮；同时兼容原生 **`Ctrl + J`** 合并后的多方块网格。
 - **Box Fill（盒体填充）**：按网格坐标快速生成实心块体（Solid）、空心房间外壳（Hollow）或批量清空（Clear）。
-- **Mesh to Bedrock Blocks（网格体素化）**：选中任意普通 Blender 3D 模型一键体素化为颜色最匹配的 Minecraft 方块建筑。勾选 **`Voxelize from Boundary`（默认开启）** 时，会从模型包围盒边界按精确 1m 步进切分体素——例如 `3×3×3 m` 的立方体会精确生成 **`3×3×3`（27 块）** 方块，并支持叠加 `Spawn Offset`。
+- **Mesh to Bedrock Blocks（网格体素化）**：选中任意普通 Blender 3D 模型一键体素化为颜色最匹配的 Minecraft 方块建筑。采用世界空间 `3×3×3` 子体素体积采样 + 6 邻域空心壳体算法，精准还原 1 格厚墙体、房间内腔、门洞缺口与薄片结构，彻底消除墙体内侧多生成一圈方块的问题；勾选 **`Voxelize from Boundary`（默认开启）** 时，例如 `3×3×3 m` 的立方体会精确生成 **`3×3×3`（27 块）** 方块，并支持叠加 `Spawn Offset`。
 - **Add Custom Bedrock Block（自定义方块）**：添加任意基岩版或第三方 Add-On 方块 ID、朝向模式与材质颜色，立即加入右侧图标调色板。
 
 ---

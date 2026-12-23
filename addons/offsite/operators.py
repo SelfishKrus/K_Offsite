@@ -536,16 +536,16 @@ class OFFSITE_OT_voxelize_mesh(bpy.types.Operator):
         depsgraph = context.evaluated_depsgraph_get()
         eval_obj = source_obj.evaluated_get(depsgraph)
         world_mat = eval_obj.matrix_world.copy()
-        inv_mat = world_mat.inverted()
-
-        bvh = BVHTree.FromObject(eval_obj, depsgraph)
         eval_mesh = eval_obj.to_mesh()
         added = 0
         try:
-            if len(eval_mesh.vertices) > 0:
-                wverts = [world_mat @ v.co for v in eval_mesh.vertices]
-            else:
-                wverts = [world_mat @ Vector(corner) for corner in eval_obj.bound_box]
+            if len(eval_mesh.vertices) == 0 or len(eval_mesh.polygons) == 0:
+                self.report({"WARNING"}, f"Mesh '{source_obj.name}' has no polygons to voxelize.")
+                return {"CANCELLED"}
+
+            wverts = [world_mat @ v.co for v in eval_mesh.vertices]
+            polys = [tuple(p.vertices) for p in eval_mesh.polygons]
+            bvh = BVHTree.FromPolygons(wverts, polys)
 
             min_wx = min(v.x for v in wverts)
             min_wy = min(v.y for v in wverts)
@@ -575,23 +575,115 @@ class OFFSITE_OT_voxelize_mesh(bpy.types.Operator):
                 return mat_bid_cache[slot]
 
             fill_interior = bool(settings.voxelize_fill_interior)
-            ray_dir_local = (inv_mat.to_3x3() @ Vector((1.0, 0.137, 0.071))).normalized()
+            ray_dirs = (
+                Vector((1.0, 0.137, 0.071)).normalized(),
+                Vector((-1.0, -0.137, -0.071)).normalized(),
+                Vector((0.113, 1.0, 0.193)).normalized(),
+                Vector((-0.113, -1.0, -0.193)).normalized(),
+                Vector((0.179, -0.083, 1.0)).normalized(),
+                Vector((-0.179, 0.083, -1.0)).normalized(),
+            )
 
-            def _is_inside_mesh(local_pt: Vector) -> bool:
-                hits = 0
-                probe = local_pt.copy()
-                for _ in range(32):
-                    h_loc, _h_norm, _h_idx, _h_dist = bvh.ray_cast(probe, ray_dir_local)
-                    if h_loc is None:
-                        break
-                    hits += 1
-                    probe = h_loc + ray_dir_local * 1e-4
-                return (hits % 2) == 1
+            def _is_inside_mesh(world_pt: Vector) -> bool:
+                odd = 0
+                for idx, rdir in enumerate(ray_dirs):
+                    hits = 0
+                    probe = world_pt.copy()
+                    for _ in range(64):
+                        h_loc, _h_norm, _h_idx, _h_dist = bvh.ray_cast(probe, rdir)
+                        if h_loc is None:
+                            break
+                        hits += 1
+                        probe = h_loc + rdir * 1e-4
+                    if (hits % 2) == 1:
+                        odd += 1
+                    if odd >= 4:
+                        return True
+                    if odd + (5 - idx) < 4:
+                        return False
+                return odd >= 4
+
+            sub_offsets = sorted(
+                (
+                    (v, v.length)
+                    for dx in (-1, 0, 1)
+                    for dy in (-1, 0, 1)
+                    for dz in (-1, 0, 1)
+                    if not (dx == 0 and dy == 0 and dz == 0)
+                    for v in (Vector((dx / 3.0, dy / 3.0, dz / 3.0)),)
+                ),
+                key=lambda item: item[1],
+            )
+
+            def _cell_occupancy(
+                cx: float,
+                cy: float,
+                cz: float,
+                tol_x: float,
+                tol_y: float,
+                tol_z: float,
+            ) -> int | None:
+                wc = Vector((cx, cy, cz))
+                nloc, nnorm, poly_idx, wdist = bvh.find_nearest(wc)
+                if nloc is None or wdist is None:
+                    return None
+
+                center_in = _is_inside_mesh(wc)
+                n_guar = 0
+                wdist_safe = wdist - 1e-4
+                while n_guar < 26 and sub_offsets[n_guar][1] < wdist_safe:
+                    n_guar += 1
+
+                occ = False
+                if center_in:
+                    cnt = 1 + n_guar
+                    if cnt >= 7:
+                        occ = True
+                    else:
+                        rem_total = 26 - n_guar
+                        for idx_s in range(n_guar, 26):
+                            if _is_inside_mesh(wc + sub_offsets[idx_s][0]):
+                                cnt += 1
+                                if cnt >= 7:
+                                    occ = True
+                                    break
+                            if cnt + (rem_total - 1 - (idx_s - n_guar)) < 7:
+                                break
+                else:
+                    rem_total = 26 - n_guar
+                    if rem_total >= 7:
+                        cnt = 0
+                        for idx_s in range(n_guar, 26):
+                            if _is_inside_mesh(wc + sub_offsets[idx_s][0]):
+                                cnt += 1
+                                if cnt >= 7:
+                                    occ = True
+                                    break
+                            if cnt + (rem_total - 1 - (idx_s - n_guar)) < 7:
+                                break
+
+                # Thin-feature / open-sheet fallback (strictly inset core & local thickness < 0.40 m on both sides)
+                if not occ:
+                    if (
+                        abs(nloc.x - cx) <= tol_x
+                        and abs(nloc.y - cy) <= tol_y
+                        and abs(nloc.z - cz) <= tol_z
+                    ):
+                        if nnorm is None or nnorm.length <= 1e-6:
+                            occ = True
+                        else:
+                            wn = nnorm.normalized()
+                            if not _is_inside_mesh(nloc - wn * 0.40) and not _is_inside_mesh(nloc + wn * 0.40):
+                                occ = True
+
+                return int(poly_idx) if occ else None
+
+            span_x = max_wx - min_wx
+            span_y = max_wy - min_wy
+            span_z = max_wz - min_wz
+            occupied_cells: dict[tuple[int, int, int], int] = {}
 
             if from_boundary:
-                span_x = max_wx - min_wx
-                span_y = max_wy - min_wy
-                span_z = max_wz - min_wz
                 nx = max(1, math.ceil(span_x - 1e-4))
                 ny = max(1, math.ceil(span_y - 1e-4))
                 nz = max(1, math.ceil(span_z - 1e-4))
@@ -605,38 +697,19 @@ class OFFSITE_OT_voxelize_mesh(bpy.types.Operator):
                 base_by = math.floor(min_wy + 0.5 + 1e-5)
                 base_bz = math.floor(min_wz + 0.5 + 1e-5)
 
+                tol_x = 0.5001 if (nx == 1 and span_x < 1.0) else 0.42
+                tol_y = 0.5001 if (ny == 1 and span_y < 1.0) else 0.42
+                tol_z = 0.5001 if (nz == 1 and span_z < 1.0) else 0.42
+
                 for ix in range(nx):
                     cx = (0.5 * (min_wx + max_wx)) if (nx == 1 and span_x < 1.0) else (min_wx + ix + 0.5)
                     for iy in range(ny):
                         cy = (0.5 * (min_wy + max_wy)) if (ny == 1 and span_y < 1.0) else (min_wy + iy + 0.5)
                         for iz in range(nz):
                             cz = (0.5 * (min_wz + max_wz)) if (nz == 1 and span_z < 1.0) else (min_wz + iz + 0.5)
-                            world_center = Vector((cx, cy, cz))
-                            local_center = inv_mat @ world_center
-                            nearest_loc, _normal, poly_idx, _dist = bvh.find_nearest(local_center)
-                            if nearest_loc is None:
-                                continue
-                            nw = world_mat @ nearest_loc
-                            occupied = (
-                                abs(nw.x - cx) <= 0.5005
-                                and abs(nw.y - cy) <= 0.5005
-                                and abs(nw.z - cz) <= 0.5005
-                            )
-                            if not occupied and fill_interior:
-                                occupied = _is_inside_mesh(local_center)
-                            if occupied:
-                                spawn_block_object(
-                                    context,
-                                    block_for_poly(poly_idx),
-                                    location=(
-                                        round(base_bx + ix + ox, 4),
-                                        round(base_by + iy + oy, 4),
-                                        round(base_bz + iz + oz, 4),
-                                    ),
-                                    collection=vox_col,
-                                    select=False,
-                                )
-                                added += 1
+                            pidx = _cell_occupancy(cx, cy, cz, tol_x, tol_y, tol_z)
+                            if pidx is not None:
+                                occupied_cells[(base_bx + ix, base_by + iy, base_bz + iz)] = pidx
             else:
                 min_x = math.floor(min_wx)
                 min_y = math.floor(min_wy)
@@ -650,28 +723,46 @@ class OFFSITE_OT_voxelize_mesh(bpy.types.Operator):
                     self.report({"ERROR"}, f"Bounding volume ({est_cells} cells) exceeds 25,000-cell limit.")
                     return {"CANCELLED"}
 
-                shell_threshold = 0.72
+                mid_bx = grid_round(0.5 * (min_wx + max_wx))
+                mid_by = grid_round(0.5 * (min_wy + max_wy))
+                mid_bz = grid_round(0.5 * (min_wz + max_wz))
+                flat_x = span_x < 0.16
+                flat_y = span_y < 0.16
+                flat_z = span_z < 0.16
+
                 for bx in range(min_x, max_x + 1):
+                    tol_x = 0.5001 if (flat_x and bx == mid_bx) else 0.42
                     for by in range(min_y, max_y + 1):
+                        tol_y = 0.5001 if (flat_y and by == mid_by) else 0.42
                         for bz in range(min_z, max_z + 1):
-                            world_center = Vector((float(bx), float(by), float(bz)))
-                            local_center = inv_mat @ world_center
-                            nearest_loc, _normal, poly_idx, _dist = bvh.find_nearest(local_center)
-                            if nearest_loc is None:
-                                continue
-                            world_dist = ((world_mat @ nearest_loc) - world_center).length
-                            occupied = world_dist <= shell_threshold
-                            if not occupied and fill_interior:
-                                occupied = _is_inside_mesh(local_center)
-                            if occupied:
-                                spawn_block_object(
-                                    context,
-                                    block_for_poly(poly_idx),
-                                    location=(round(bx + ox, 4), round(by + oy, 4), round(bz + oz, 4)),
-                                    collection=vox_col,
-                                    select=False,
-                                )
-                                added += 1
+                            tol_z = 0.5001 if (flat_z and bz == mid_bz) else 0.42
+                            pidx = _cell_occupancy(float(bx), float(by), float(bz), tol_x, tol_y, tol_z)
+                            if pidx is not None:
+                                occupied_cells[(bx, by, bz)] = pidx
+
+            if not fill_interior and occupied_cells:
+                occupied_cells = {
+                    cell: pidx
+                    for cell, pidx in occupied_cells.items()
+                    if not (
+                        (cell[0] - 1, cell[1], cell[2]) in occupied_cells
+                        and (cell[0] + 1, cell[1], cell[2]) in occupied_cells
+                        and (cell[0], cell[1] - 1, cell[2]) in occupied_cells
+                        and (cell[0], cell[1] + 1, cell[2]) in occupied_cells
+                        and (cell[0], cell[1], cell[2] - 1) in occupied_cells
+                        and (cell[0], cell[1], cell[2] + 1) in occupied_cells
+                    )
+                }
+
+            for (gx, gy, gz), pidx in sorted(occupied_cells.items()):
+                spawn_block_object(
+                    context,
+                    block_for_poly(pidx),
+                    location=(round(gx + ox, 4), round(gy + oy, 4), round(gz + oz, 4)),
+                    collection=vox_col,
+                    select=False,
+                )
+                added += 1
         finally:
             eval_obj.to_mesh_clear()
 
