@@ -214,11 +214,13 @@ class OffsiteSceneSettings(bpy.types.PropertyGroup):
     )
     search_filter: StringProperty(name="Search", default="", update=_on_palette_filter_update)
     palette_page: IntProperty(name="Palette Page", default=0, min=0)
-    spawn_offset: IntVectorProperty(
+    spawn_offset: FloatVectorProperty(
         name="Spawn Offset",
-        description="Integer grid coordinate offset (X, Y, Z) added when spawning blocks",
+        description="Coordinate offset (X, Y, Z) added when spawning blocks (supports decimal precision such as 0.5)",
         size=3,
-        default=(0, 0, 0),
+        default=(0.0, 0.0, 0.0),
+        precision=2,
+        step=50,
         subtype="XYZ",
     )
     click_action: EnumProperty(name="Icon Click Mode", items=_CLICK_ACTION_ITEMS, default="ADD")
@@ -412,7 +414,7 @@ class VIEW3D_PT_offsite_palette(bpy.types.Panel):
         off_row = layout.row(align=True)
         off_row.label(text="Offset:")
         off_row.prop(settings, "spawn_offset", text="")
-        if any(int(v) != 0 for v in settings.spawn_offset):
+        if any(abs(float(v)) > 1e-6 for v in settings.spawn_offset):
             off_row.operator("offsite.reset_spawn_offset", text="", icon="LOOP_BACK")
 
         cat_row = layout.row(align=True)

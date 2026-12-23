@@ -41,12 +41,14 @@ from .scene_grid import (
     _find_layer_collection,
     collect_placed_voxels,
     collect_voxels_from_object,
+    collect_voxels_with_centers_from_object,
     configure_native_blender_environment,
     create_native_block_group,
     ensure_block_mesh,
     ensure_build_collection,
     get_all_block_defs,
     get_block_def,
+    grid_round,
     is_offsite_block_object,
     is_offsite_exportable_object,
     is_offsite_group_object,
@@ -59,17 +61,30 @@ from .scene_grid import (
 
 def _snapped_cursor_grid(scene: bpy.types.Scene) -> tuple[int, int, int]:
     cur = scene.cursor.location
-    return (math.floor(cur.x + 0.5), math.floor(cur.y + 0.5), math.floor(cur.z + 0.5))
+    return (grid_round(cur.x), grid_round(cur.y), grid_round(cur.z))
 
 
 def _resolve_spawn_location(
     context: bpy.types.Context,
-    base_xyz: tuple[int, int, int] | None = None,
-) -> tuple[int, int, int]:
+    base_xyz: tuple[float, float, float] | None = None,
+) -> tuple[float, float, float]:
     if base_xyz is None:
         return resolve_cursor_placement_cell(context)
     off = context.scene.offsite.spawn_offset
-    return (int(base_xyz[0]) + int(off[0]), int(base_xyz[1]) + int(off[1]), int(base_xyz[2]) + int(off[2]))
+    return (
+        round(float(base_xyz[0]) + float(off[0]), 4),
+        round(float(base_xyz[1]) + float(off[1]), 4),
+        round(float(base_xyz[2]) + float(off[2]), 4),
+    )
+
+
+def _format_loc(loc: tuple[float, float, float]) -> tuple[int | float, int | float, int | float]:
+    def _clean(v: float) -> int | float:
+        r = round(float(v), 4)
+        ri = int(round(r))
+        return ri if abs(r - ri) < 1e-6 else r
+
+    return (_clean(loc[0]), _clean(loc[1]), _clean(loc[2]))
 
 
 def _ensure_solid_texture_shading(context: bpy.types.Context) -> None:
@@ -143,7 +158,7 @@ class OFFSITE_OT_spawn_block(bpy.types.Operator):
         _ensure_solid_texture_shading(context)
         loc = _resolve_spawn_location(context)
         spawn_block_object(context, bid, location=loc, select=True)
-        self.report({"INFO"}, f"Added {bid} at {loc}. Use native G / R / Shift+D / Alt+D.")
+        self.report({"INFO"}, f"Added {bid} at {_format_loc(loc)}. Use native G / R / Shift+D / Alt+D.")
         return {"FINISHED"}
 
 
@@ -154,7 +169,7 @@ class OFFSITE_OT_reset_spawn_offset(bpy.types.Operator):
     bl_options = {"REGISTER", "UNDO"}
 
     def execute(self, context: bpy.types.Context):
-        context.scene.offsite.spawn_offset = (0, 0, 0)
+        context.scene.offsite.spawn_offset = (0.0, 0.0, 0.0)
         return {"FINISHED"}
 
 
@@ -200,7 +215,7 @@ class OFFSITE_OT_palette_click(bpy.types.Operator):
 
         loc = _resolve_spawn_location(context)
         spawn_block_object(context, bid, location=loc, select=True)
-        self.report({"INFO"}, f"Added {bid} at {loc}. Use native G / R / Shift+D / Alt+D.")
+        self.report({"INFO"}, f"Added {bid} at {_format_loc(loc)}. Use native G / R / Shift+D / Alt+D.")
         return {"FINISHED"}
 
 
@@ -279,16 +294,16 @@ class OFFSITE_OT_ungroup_blocks(bpy.types.Operator):
         cols_to_check: set[str] = set()
 
         for grp in groups:
-            voxels = collect_voxels_from_object(context, grp)
+            voxels_with_centers = collect_voxels_with_centers_from_object(context, grp)
             if grp.offsite_block.group_collection_name:
                 cols_to_check.add(grp.offsite_block.group_collection_name)
-            for v in voxels:
+            for v, center in voxels_with_centers:
                 bdef = get_block_def(scene, v.block_id)
                 rot = bedrock_states_to_blender_euler(bdef.shape, bdef.state_schema, v.states)
                 obj = spawn_block_object(
                     context,
                     v.block_id,
-                    location=(v.bx, v.by, v.bz),
+                    location=center,
                     rotation_euler=rot,
                     waterlogged=v.waterlogged,
                     raw_states=v.states,
@@ -388,7 +403,11 @@ class OFFSITE_OT_snap_selected(bpy.types.Operator):
             return {"CANCELLED"}
         half_pi = math.pi * 0.5
         for obj in selected:
-            obj.location = (round(obj.location.x), round(obj.location.y), round(obj.location.z))
+            obj.location = (
+                float(grid_round(obj.location.x)),
+                float(grid_round(obj.location.y)),
+                float(grid_round(obj.location.z)),
+            )
             obj.rotation_euler = (
                 round(obj.rotation_euler.x / half_pi) * half_pi,
                 round(obj.rotation_euler.y / half_pi) * half_pi,
@@ -470,7 +489,7 @@ class OFFSITE_OT_fill_box(bpy.types.Operator):
         existing_map: dict[tuple[int, int, int], bpy.types.Object] = {}
         for obj in list(scene.objects):
             if is_offsite_block_object(obj):
-                existing_map[(round(obj.location.x), round(obj.location.y), round(obj.location.z))] = obj
+                existing_map[(grid_round(obj.location.x), grid_round(obj.location.y), grid_round(obj.location.z))] = obj
 
         bid = settings.active_block_id
         changed = 0
@@ -535,7 +554,7 @@ class OFFSITE_OT_voxelize_mesh(bpy.types.Operator):
             max_wy = max(v.y for v in wverts)
             max_wz = max(v.z for v in wverts)
 
-            ox, oy, oz = (int(v) for v in settings.spawn_offset)
+            ox, oy, oz = (round(float(v), 4) for v in settings.spawn_offset)
             from_boundary = bool(settings.voxelize_from_boundary)
 
             mats = list(eval_mesh.materials)
@@ -582,9 +601,9 @@ class OFFSITE_OT_voxelize_mesh(bpy.types.Operator):
                     self.report({"ERROR"}, f"Bounding volume ({est_cells} cells) exceeds 25,000-cell limit.")
                     return {"CANCELLED"}
 
-                base_bx = math.floor(min_wx + 0.5 + 1e-5) + ox
-                base_by = math.floor(min_wy + 0.5 + 1e-5) + oy
-                base_bz = math.floor(min_wz + 0.5 + 1e-5) + oz
+                base_bx = math.floor(min_wx + 0.5 + 1e-5)
+                base_by = math.floor(min_wy + 0.5 + 1e-5)
+                base_bz = math.floor(min_wz + 0.5 + 1e-5)
 
                 for ix in range(nx):
                     cx = (0.5 * (min_wx + max_wx)) if (nx == 1 and span_x < 1.0) else (min_wx + ix + 0.5)
@@ -609,7 +628,11 @@ class OFFSITE_OT_voxelize_mesh(bpy.types.Operator):
                                 spawn_block_object(
                                     context,
                                     block_for_poly(poly_idx),
-                                    location=(base_bx + ix, base_by + iy, base_bz + iz),
+                                    location=(
+                                        round(base_bx + ix + ox, 4),
+                                        round(base_by + iy + oy, 4),
+                                        round(base_bz + iz + oz, 4),
+                                    ),
                                     collection=vox_col,
                                     select=False,
                                 )
@@ -644,7 +667,7 @@ class OFFSITE_OT_voxelize_mesh(bpy.types.Operator):
                                 spawn_block_object(
                                     context,
                                     block_for_poly(poly_idx),
-                                    location=(bx + ox, by + oy, bz + oz),
+                                    location=(round(bx + ox, 4), round(by + oy, 4), round(bz + oz, 4)),
                                     collection=vox_col,
                                     select=False,
                                 )
@@ -746,13 +769,13 @@ class OFFSITE_OT_load_sample_pavilion(bpy.types.Operator):
         put(6, 0, 3, "minecraft:lantern", "LANTERN", half=1)
         put(4, 4, 6, "minecraft:lantern", "LANTERN", half=1)
 
-        ox, oy, oz = (int(v) for v in scene.offsite.spawn_offset)
+        ox, oy, oz = (round(float(v), 4) for v in scene.offsite.spawn_offset)
         for (x, y, z), (bid, shape, facing, half, axis) in sorted(spec.items()):
             rot = compute_instance_euler(shape, facing=facing, vertical_half=half, pillar_axis=axis)
             spawn_block_object(
                 context,
                 bid,
-                location=(x + ox, y + oy, z + oz),
+                location=(round(x + ox, 4), round(y + oy, 4), round(z + oz, 4)),
                 rotation_euler=rot,
                 collection=build_col,
                 select=False,

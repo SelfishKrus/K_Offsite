@@ -55,6 +55,11 @@ def block_id_hash(block_id: str) -> int:
     return zlib.crc32(block_id.encode("utf-8")) & 0x7FFFFFFF
 
 
+def grid_round(val: float) -> int:
+    """Uniform translation-invariant grid quantizer: maps k -> k and k + 0.5 -> k bijectively for all integers k."""
+    return math.ceil(float(val) - 0.5 - 1e-4)
+
+
 def encode_nbt_b64(comp: TagCompound | None) -> str:
     if comp is None or len(comp) == 0:
         return ""
@@ -819,11 +824,11 @@ def create_native_block_group(
     sub_col = bpy.data.collections.new(sub_col_name)
     groups_root.children.link(sub_col)
 
-    # Anchor group origin at the integer min corner of all members so G/R/Array/Mirror act around the group itself
-    min_x = min(round(o.location.x) for o in members)
-    min_y = min(round(o.location.y) for o in members)
-    min_z = min(round(o.location.z) for o in members)
-    pivot = Vector((float(min_x), float(min_y), float(min_z)))
+    # Anchor group origin at the exact min corner of all members so G/R/Array/Mirror act around the group itself
+    min_x = min(round(float(o.location.x), 4) for o in members)
+    min_y = min(round(float(o.location.y), 4) for o in members)
+    min_z = min(round(float(o.location.z), 4) for o in members)
+    pivot = Vector((min_x, min_y, min_z))
 
     for obj in members:
         # Ensure up-to-date tagged mesh before moving into the group collection
@@ -1155,10 +1160,10 @@ def _collect_voxels_from_single_object(
     obj: bpy.types.Object,
     hash_to_bdef: dict[int, BlockDef],
     base_geom_cache: dict[str, tuple[int, list[Vector], Vector, tuple | None]],
-) -> tuple[list[PlacedVoxel], bool]:
+) -> tuple[list[PlacedVoxel], list[tuple[float, float, float]], bool]:
     """Evaluate a single Offsite block, Ctrl+J multi-block mesh, or BlockGroup object (with all native modifiers).
 
-    Returns (voxels, is_modifier_expanded).
+    Returns (voxels, centers, is_modifier_expanded).
     """
     scene = context.scene
     is_group = is_offsite_group_object(obj)
@@ -1186,7 +1191,8 @@ def _collect_voxels_from_single_object(
             eval_obj = obj.evaluated_get(depsgraph)
             world_mat = eval_obj.matrix_world.copy()
             t = world_mat.translation
-            bx, by, bz = round(t.x), round(t.y), round(t.z)
+            center = (round(float(t.x), 4), round(float(t.y), 4), round(float(t.z), 4))
+            bx, by, bz = grid_round(t.x), grid_round(t.y), grid_round(t.z)
             if is_rail_block_id(block_id):
                 raw_st = decode_nbt_b64(obj.offsite_block.raw_states_b64)
                 if raw_st is not None:
@@ -1199,7 +1205,11 @@ def _collect_voxels_from_single_object(
                     )
             else:
                 states = _resolve_states_for_object(obj, bdef_obj, world_mat.to_3x3())
-            return [PlacedVoxel(bx, by, bz, block_id, states, waterlogged=waterlogged_obj, block_entity=block_entity)], False
+            return (
+                [PlacedVoxel(bx, by, bz, block_id, states, waterlogged=waterlogged_obj, block_entity=block_entity)],
+                [center],
+                False,
+            )
 
     # Temporarily disable Mirror/Array vertex welding so every block instance keeps its full canonical vertex stride
     saved_merge_flags: list[tuple[bpy.types.Modifier, str, bool]] = []
@@ -1212,6 +1222,7 @@ def _collect_voxels_from_single_object(
             mod.use_merge_vertices = False
 
     out: list[PlacedVoxel] = []
+    centers: list[tuple[float, float, float]] = []
     has_non_group_modifiers = any(m.type != "NODES" or m.name != "OffsiteGroupSource" for m in obj.modifiers)
     try:
         depsgraph = context.evaluated_depsgraph_get()
@@ -1221,7 +1232,7 @@ def _collect_voxels_from_single_object(
         try:
             n_eval = len(eval_mesh.vertices)
             if n_eval == 0:
-                return out, False
+                return out, centers, False
 
             attr_bid = eval_mesh.attributes.get(ATTR_BLOCK_ID)
             attr_vid = eval_mesh.attributes.get(ATTR_VERT_IDX)
@@ -1291,7 +1302,12 @@ def _collect_voxels_from_single_object(
                         chunk_rot3 = world_mat.to_3x3()
 
                     cell_center = chunk_mid - (chunk_rot3 @ base_mid)
-                    bx, by, bz = round(cell_center.x), round(cell_center.y), round(cell_center.z)
+                    center = (
+                        round(float(cell_center.x), 4),
+                        round(float(cell_center.y), 4),
+                        round(float(cell_center.z), 4),
+                    )
+                    bx, by, bz = grid_round(cell_center.x), grid_round(cell_center.y), grid_round(cell_center.z)
                     wl = bool(wl_vals[cursor]) if attr_wl is not None else waterlogged_obj
 
                     if is_rail:
@@ -1327,22 +1343,25 @@ def _collect_voxels_from_single_object(
                     out.append(
                         PlacedVoxel(bx, by, bz, bdef.block_id, states, waterlogged=wl, block_entity=be_payload)
                     )
+                    centers.append(center)
                     emitted_idx += 1
                     cursor += n_base
-                return out, (has_non_group_modifiers and len(out) > 1)
+                return out, centers, (has_non_group_modifiers and len(out) > 1)
 
             # Legacy fallback for older .blend meshes without offsite_bid/offsite_vid attributes
             if is_group or bdef_obj is None or base_mesh is None:
-                return out, False
+                return out, centers, False
             n_base = len(base_mesh.vertices)
             if n_base == 0 or n_eval == n_base or (n_eval % n_base != 0):
                 t = world_mat.translation
-                bx, by, bz = round(t.x), round(t.y), round(t.z)
+                center = (round(float(t.x), 4), round(float(t.y), 4), round(float(t.z), 4))
+                bx, by, bz = grid_round(t.x), grid_round(t.y), grid_round(t.z)
                 states = _resolve_states_for_object(obj, bdef_obj, world_mat.to_3x3())
                 out.append(
                     PlacedVoxel(bx, by, bz, block_id, states, waterlogged=waterlogged_obj, block_entity=block_entity)
                 )
-                return out, False
+                centers.append(center)
+                return out, centers, False
 
             base_pts = [v.co.copy() for v in base_mesh.vertices]
             bmin = Vector((min(p.x for p in base_pts), min(p.y for p in base_pts), min(p.z for p in base_pts)))
@@ -1364,53 +1383,138 @@ def _collect_voxels_from_single_object(
                 else:
                     chunk_rot3 = world_mat.to_3x3()
                 cell_center = chunk_mid - (chunk_rot3 @ base_mid)
-                bx, by, bz = round(cell_center.x), round(cell_center.y), round(cell_center.z)
+                center = (
+                    round(float(cell_center.x), 4),
+                    round(float(cell_center.y), 4),
+                    round(float(cell_center.z), 4),
+                )
+                bx, by, bz = grid_round(cell_center.x), grid_round(cell_center.y), grid_round(cell_center.z)
                 states = _resolve_states_for_object(obj, bdef_obj, chunk_rot3, force_update_orientation=(c > 0))
                 out.append(
                     PlacedVoxel(bx, by, bz, block_id, states, waterlogged=waterlogged_obj, block_entity=block_entity)
                 )
+                centers.append(center)
         finally:
             eval_obj.to_mesh_clear()
     finally:
         for mod, attr_name, orig_val in saved_merge_flags:
             setattr(mod, attr_name, orig_val)
 
-    return out, (has_non_group_modifiers and len(out) > 1)
+    return out, centers, (has_non_group_modifiers and len(out) > 1)
+
+
+def collect_voxels_with_centers_from_object(
+    context: bpy.types.Context,
+    obj: bpy.types.Object,
+) -> list[tuple[PlacedVoxel, tuple[float, float, float]]]:
+    """Evaluate one Offsite block or BlockGroup object and return (PlacedVoxel, exact_world_center) pairs."""
+    hash_to_bdef = {block_id_hash(b.block_id): b for b in get_all_block_defs(context.scene)}
+    voxels, centers, is_mod = _collect_voxels_from_single_object(context, obj, hash_to_bdef, {})
+    if is_mod:
+        mod_rail_idx = {i for i, v in enumerate(voxels) if is_rail_block_id(v.block_id)}
+        stitch_modifier_rails(voxels, mod_rail_idx)
+    return list(zip(voxels, centers))
 
 
 def collect_voxels_from_object(context: bpy.types.Context, obj: bpy.types.Object) -> list[PlacedVoxel]:
     """Public helper to evaluate one Offsite block or BlockGroup object (used by Ungroup/Bake & Export)."""
-    hash_to_bdef = {block_id_hash(b.block_id): b for b in get_all_block_defs(context.scene)}
-    voxels, is_mod = _collect_voxels_from_single_object(context, obj, hash_to_bdef, {})
-    if is_mod:
-        mod_rail_idx = {i for i, v in enumerate(voxels) if is_rail_block_id(v.block_id)}
-        stitch_modifier_rails(voxels, mod_rail_idx)
-    return voxels
+    return [v for v, _c in collect_voxels_with_centers_from_object(context, obj)]
+
+
+def _collect_placed_voxels_with_centers(
+    context: bpy.types.Context,
+) -> list[tuple[PlacedVoxel, tuple[float, float, float]]]:
+    """Read all Offsite blocks, Ctrl+J joined meshes, and BlockGroups with their exact evaluated 3D world centers."""
+    scene = context.scene
+    hash_to_bdef = {block_id_hash(b.block_id): b for b in get_all_block_defs(scene)}
+    base_geom_cache: dict[str, tuple[int, list[Vector], Vector, tuple | None]] = {}
+    placed: list[PlacedVoxel] = []
+    centers: list[tuple[float, float, float]] = []
+    modifier_rail_indices: set[int] = set()
+
+    for obj in scene.objects:
+        if obj.hide_viewport or not is_offsite_exportable_object(obj):
+            continue
+        if _is_object_in_groups_library(obj):
+            continue
+        start_idx = len(placed)
+        voxels, obj_centers, is_mod = _collect_voxels_from_single_object(context, obj, hash_to_bdef, base_geom_cache)
+        placed.extend(voxels)
+        centers.extend(obj_centers)
+        if is_mod:
+            for offset, v in enumerate(voxels):
+                if is_rail_block_id(v.block_id):
+                    modifier_rail_indices.add(start_idx + offset)
+
+    if modifier_rail_indices:
+        stitch_modifier_rails(placed, modifier_rail_indices)
+
+    return list(zip(placed, centers))
 
 
 def resolve_cursor_placement_cell(
     context: bpy.types.Context,
     surface_tolerance: float = 0.06,
-) -> tuple[int, int, int]:
-    """Resolve the Minecraft-style target integer grid cell from Blender's 3D Cursor.
+) -> tuple[float, float, float]:
+    """Resolve the Minecraft-style target placement location from Blender's 3D Cursor.
 
     When the 3D Cursor sits on any exposed face of an Offsite block (including blocks created by
-    Array modifiers, Mirror modifiers, BlockGroups, or Ctrl+J), returns the adjacent voxel cell
-    across that clicked face (plus spawn_offset). Otherwise falls back to uniform half-up rounding
-    of the 3D Cursor location (plus spawn_offset).
+    Array modifiers, Mirror modifiers, BlockGroups, or Ctrl+J, at integer or decimal-offset
+    coordinates such as 0.5), returns the adjacent cell center across that clicked face (plus
+    float spawn_offset). Otherwise falls back to grid_round of the 3D Cursor (plus float spawn_offset).
     """
     scene = context.scene
     cur = Vector(scene.cursor.location)
     off = scene.offsite.spawn_offset
-    ox, oy, oz = int(off[0]), int(off[1]), int(off[2])
+    ox, oy, oz = round(float(off[0]), 4), round(float(off[1]), 4), round(float(off[2]), 4)
 
-    voxels = collect_placed_voxels(context)
-    occupied: set[tuple[int, int, int]] = {(v.bx, v.by, v.bz) for v in voxels}
+    voxels_with_centers = _collect_placed_voxels_with_centers(context)
+    buckets: dict[tuple[int, int, int], list[tuple[float, float, float]]] = {}
+    for _v, c in voxels_with_centers:
+        bkey = (math.floor(c[0]), math.floor(c[1]), math.floor(c[2]))
+        buckets.setdefault(bkey, []).append(c)
 
-    if occupied:
+    def _find_owner_center(pt: Vector) -> tuple[float, float, float] | None:
+        bx, by, bz = math.floor(pt.x), math.floor(pt.y), math.floor(pt.z)
+        best: tuple[float, float, float] | None = None
+        best_rank: tuple[float, float] | None = None
+        fallback: tuple[float, float, float] | None = None
+        fallback_rank: tuple[float, float] | None = None
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    for c in buckets.get((bx + dx, by + dy, bz + dz), ()):
+                        ex = abs(pt.x - c[0])
+                        ey = abs(pt.y - c[1])
+                        ez = abs(pt.z - c[2])
+                        cheb = max(ex, ey, ez)
+                        dsq = ex * ex + ey * ey + ez * ez
+                        if cheb <= 0.505:
+                            rk = (cheb, dsq)
+                            if best_rank is None or rk < best_rank:
+                                best_rank = rk
+                                best = c
+                        elif max(ex, ey) <= 0.505 and ez <= 0.58:
+                            rk = (cheb, dsq)
+                            if fallback_rank is None or rk < fallback_rank:
+                                fallback_rank = rk
+                                fallback = c
+        return best if best is not None else fallback
+
+    def _is_center_occupied(tgt: tuple[float, float, float]) -> bool:
+        bx, by, bz = math.floor(tgt[0]), math.floor(tgt[1]), math.floor(tgt[2])
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    for c in buckets.get((bx + dx, by + dy, bz + dz), ()):
+                        if max(abs(tgt[0] - c[0]), abs(tgt[1] - c[1]), abs(tgt[2] - c[2])) < 0.25:
+                            return True
+        return False
+
+    if buckets:
         depsgraph = context.evaluated_depsgraph_get()
         best_key: tuple[bool, bool, float, float] | None = None
-        best_target: tuple[int, int, int] | None = None
+        best_target: tuple[float, float, float] | None = None
 
         for obj in scene.objects:
             if obj.hide_viewport or not is_offsite_exportable_object(obj):
@@ -1442,6 +1546,18 @@ def resolve_cursor_placement_cell(
                 ):
                     continue
 
+                is_single_unmodified = False
+                if not is_offsite_group_object(obj) and not obj.modifiers and obj.data is not None:
+                    bid = get_object_block_id(obj)
+                    n_canon, _, _, _ = _get_canonical_shape_geom(get_block_def(scene, bid).shape)
+                    if len(eval_mesh.vertices) == n_canon:
+                        is_single_unmodified = True
+                single_c0 = (
+                    round(float(world_mat.translation.x), 4),
+                    round(float(world_mat.translation.y), 4),
+                    round(float(world_mat.translation.z), 4),
+                )
+
                 bvh = BVHTree.FromObject(eval_obj, depsgraph)
                 inv3 = inv_mat.to_3x3()
                 nmat = inv_mat.transposed().to_3x3()
@@ -1467,11 +1583,18 @@ def resolve_cursor_placement_cell(
                     else:
                         p_face = wp
                     p_in = p_face - wn * 0.02
-                    b0 = (
-                        math.floor(p_in.x + 0.5),
-                        math.floor(p_in.y + 0.5),
-                        math.floor(p_in.z + 0.5),
-                    )
+
+                    if is_single_unmodified:
+                        c0 = single_c0
+                        owner_missing = False
+                    else:
+                        c0_found = _find_owner_center(p_in)
+                        owner_missing = c0_found is None
+                        c0 = (
+                            c0_found
+                            if c0_found is not None
+                            else (float(grid_round(p_in.x)), float(grid_round(p_in.y)), float(grid_round(p_in.z)))
+                        )
 
                     ax, ay, az = abs(wn.x), abs(wn.y), abs(wn.z)
                     if az >= ax and az >= ay:
@@ -1481,9 +1604,9 @@ def resolve_cursor_placement_cell(
                     else:
                         d = (0, 1 if wn.y >= 0.0 else -1, 0)
 
-                    tgt = (b0[0] + d[0], b0[1] + d[1], b0[2] + d[2])
+                    tgt = (round(c0[0] + d[0], 4), round(c0[1] + d[1], 4), round(c0[2] + d[2], 4))
                     # Prefer unoccupied target cell, then confirmed occupied source block, then closest distance, then +Z top
-                    cand_key = (tgt in occupied, b0 not in occupied, round(world_dist, 4), -float(wn.z))
+                    cand_key = (_is_center_occupied(tgt), owner_missing, round(world_dist, 4), -float(wn.z))
                     if best_key is None or cand_key < best_key:
                         best_key = cand_key
                         best_target = tgt
@@ -1491,38 +1614,20 @@ def resolve_cursor_placement_cell(
                 eval_obj.to_mesh_clear()
 
         if best_target is not None:
-            return (best_target[0] + ox, best_target[1] + oy, best_target[2] + oz)
+            return (
+                round(best_target[0] + ox, 4),
+                round(best_target[1] + oy, 4),
+                round(best_target[2] + oz, 4),
+            )
 
-    # Free-space fallback: uniform half-up grid rounding (+ spawn_offset)
+    # Free-space fallback: uniform grid_round (+ float spawn_offset)
     return (
-        math.floor(cur.x + 0.5) + ox,
-        math.floor(cur.y + 0.5) + oy,
-        math.floor(cur.z + 0.5) + oz,
+        round(grid_round(cur.x) + ox, 4),
+        round(grid_round(cur.y) + oy, 4),
+        round(grid_round(cur.z) + oz, 4),
     )
 
 
 def collect_placed_voxels(context: bpy.types.Context) -> list[PlacedVoxel]:
     """Read all Offsite blocks, Ctrl+J joined meshes, and BlockGroups (including native Array/Mirror/etc. modifiers)."""
-    scene = context.scene
-    hash_to_bdef = {block_id_hash(b.block_id): b for b in get_all_block_defs(scene)}
-    base_geom_cache: dict[str, tuple[int, list[Vector], Vector, tuple | None]] = {}
-    placed: list[PlacedVoxel] = []
-    modifier_rail_indices: set[int] = set()
-
-    for obj in scene.objects:
-        if obj.hide_viewport or not is_offsite_exportable_object(obj):
-            continue
-        if _is_object_in_groups_library(obj):
-            continue
-        start_idx = len(placed)
-        voxels, is_mod = _collect_voxels_from_single_object(context, obj, hash_to_bdef, base_geom_cache)
-        placed.extend(voxels)
-        if is_mod:
-            for offset, v in enumerate(voxels):
-                if is_rail_block_id(v.block_id):
-                    modifier_rail_indices.add(start_idx + offset)
-
-    if modifier_rail_indices:
-        stitch_modifier_rails(placed, modifier_rail_indices)
-
-    return placed
+    return [v for v, _c in _collect_placed_voxels_with_centers(context)]

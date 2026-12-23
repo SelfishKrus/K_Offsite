@@ -498,6 +498,7 @@ def _collect_virtual_modifier_rail_nodes(scene, live_rail_objs: dict[str, object
     from .scene_grid import (
         _is_object_in_groups_library,
         collect_voxels_from_object,
+        grid_round,
         is_offsite_group_object,
     )
 
@@ -518,7 +519,7 @@ def _collect_virtual_modifier_rail_nodes(scene, live_rail_objs: dict[str, object
             voxels = collect_voxels_from_object(ctx, obj)
         except Exception:
             continue
-        base_pos = (round(obj.location.x), round(obj.location.y), round(obj.location.z))
+        base_pos = (grid_round(obj.location.x), grid_round(obj.location.y), grid_round(obj.location.z))
         for v in voxels:
             if not is_rail_block_id(v.block_id):
                 continue
@@ -606,7 +607,7 @@ def sync_scene_rails(
     if _IS_SYNCING_RAILS or scene is None:
         return
 
-    from .scene_grid import _is_object_in_groups_library, get_object_block_id, is_offsite_block_object
+    from .scene_grid import _is_object_in_groups_library, get_object_block_id, grid_round, is_offsite_block_object
 
     sc_key = scene.as_pointer()
     prev_snap = _SCENE_RAIL_SNAPSHOT.get(sc_key, {})
@@ -630,7 +631,7 @@ def sync_scene_rails(
             new_snap = {}
             for name, obj in live_objs.items():
                 bid = get_object_block_id(obj)
-                pos = (round(obj.location.x), round(obj.location.y), round(obj.location.z))
+                pos = (grid_round(obj.location.x), grid_round(obj.location.y), grid_round(obj.location.z))
                 rdir = int(obj.offsite_block.rail_direction)
                 pw = bool(obj.offsite_block.rail_powered)
                 lk = bool(obj.offsite_block.rail_manual_lock)
@@ -655,7 +656,7 @@ def sync_scene_rails(
 
         for name, obj in live_objs.items():
             bid = get_object_block_id(obj)
-            pos = (round(obj.location.x), round(obj.location.y), round(obj.location.z))
+            pos = (grid_round(obj.location.x), grid_round(obj.location.y), grid_round(obj.location.z))
             rdir = int(obj.offsite_block.rail_direction)
             pw = bool(obj.offsite_block.rail_powered)
             lk = bool(obj.offsite_block.rail_manual_lock)
@@ -719,7 +720,7 @@ def sync_scene_rails(
             obj = live_objs.get(name)
             if obj is None:
                 continue
-            pos = (round(obj.location.x), round(obj.location.y), round(obj.location.z))
+            pos = (grid_round(obj.location.x), grid_round(obj.location.y), grid_round(obj.location.z))
             node = world.rails.get(pos)
             if node is None:
                 continue
